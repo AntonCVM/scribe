@@ -20,9 +20,13 @@ dev = ["ruff"]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.uv]
+# Solo Linux con GPU NVIDIA: no tiene sentido resolver para otras plataformas.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
 [tool.uv.sources]
 nemo-toolkit = { git = "https://github.com/NVIDIA-NeMo/Speech.git", rev = "029975080ef4816fcd675c02c5484e55647ec9e1" }
-torch = { index = "pytorch-cu132" }
+torch = { index = "pytorch-cu132", marker = "sys_platform == 'linux'" }
 
 [[tool.uv.index]]
 name = "pytorch-cu132"
