@@ -42,19 +42,26 @@ def a_wav(origen, carpeta):
     return destino
 
 
-def cargar_en_gpu(clase, nombre, bf16=False):
-    """Carga en CPU, opcionalmente pasa a bf16 y luego a GPU (cabe junto a Ollama).
+def comprobar_gpu(minimo_gb=12):
+    """Para antes de empezar si no hay GPU CUDA o no tiene VRAM libre suficiente.
 
-    Sin CUDA se para, en vez de caer en la CPU sin avisar.
+    Mejor un mensaje claro al principio que caer en la CPU sin avisar o un OOM a mitad.
     """
     import torch
 
     if not torch.cuda.is_available():
         raise SystemExit("No se detecta GPU CUDA (¿driver o LD_LIBRARY_PATH?). Abortando.")
-    modelo = clase.from_pretrained(nombre, map_location="cpu")
-    if bf16:
-        modelo = modelo.to(torch.bfloat16)
-    return modelo.to("cuda").eval()
+    libre, total = (b / 2**30 for b in torch.cuda.mem_get_info())
+    print(f"[gpu] {torch.cuda.get_device_name(0)}: {libre:.1f} de {total:.1f} GB libres")
+    if libre < minimo_gb:
+        raise SystemExit(
+            f"Solo hay {libre:.1f} GB de VRAM libres y hacen falta ~{minimo_gb}. "
+            "Libera la GPU (p. ej. `ollama-ctl pin off`) y vuelve a lanzarlo."
+        )
+
+
+def cargar_en_gpu(clase, nombre):
+    return clase.from_pretrained(nombre).to("cuda").eval()
 
 
 def vaciar_gpu():
@@ -133,7 +140,7 @@ def transcribir(wavs, diar, margen=0.15):
     import torch
     from nemo.collections.asr.models import ASRModel
 
-    modelo = cargar_en_gpu(ASRModel, ASR_MODEL, bf16=True)
+    modelo = cargar_en_gpu(ASRModel, ASR_MODEL)
     resultado = {}
     for wav in wavs:
         t = time.time()
@@ -186,6 +193,7 @@ def main():
 
     modelos = configurar_caches()
     print(f"[modelos] {modelos}")
+    comprobar_gpu()
     args.out.mkdir(parents=True, exist_ok=True)
 
     # Los WAV intermedios viven en un directorio temporal que se borra al salir,
