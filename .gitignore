@@ -1,0 +1,19 @@
+# Entorno y estado generado
+.venv/
+.direnv/
+.env.local
+.env.worktree
+__pycache__/
+.ruff_cache/
+
+# Modelos descargados (por defecto, si no se define VOICE_MODELS_DIR)
+models/
+
+# Audio y transcripciones: contienen datos de clientes, nunca al repo
+salida/
+*.wav
+*.m4a
+*.mp3
+*.ogg
+*.opus
+*.flac

@@ -1,0 +1,33 @@
+[project]
+name = "transcribir-reuniones"
+version = "0.1.0"
+description = "Transcribe reuniones en español distinguiendo hablantes, 100 % en local"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  # NeMo desde GitHub: la 3.0.0 de PyPI no carga Nemotron-3-Diarization
+  # (le falta self_attention_model='rope').
+  "nemo-toolkit[asr,cu13]",
+  "torch",
+]
+
+[project.scripts]
+transcribir = "transcribir_reuniones.cli:main"
+
+[dependency-groups]
+dev = ["ruff"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+nemo-toolkit = { git = "https://github.com/NVIDIA-NeMo/Speech.git", rev = "029975080ef4816fcd675c02c5484e55647ec9e1" }
+torch = { index = "pytorch-cu132" }
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.ruff]
+line-length = 100
