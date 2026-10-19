@@ -8,6 +8,8 @@ dependencies = [
   # (le falta self_attention_model='rope').
   "nemo-toolkit[asr,cu13]",
   "torch",
+  "numpy",
+  "soundfile",
 ]
 
 [project.scripts]

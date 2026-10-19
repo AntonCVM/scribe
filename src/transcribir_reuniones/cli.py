@@ -42,10 +42,24 @@ def a_wav(origen, carpeta):
     return destino
 
 
-def liberar(modelo):
+def cargar_en_gpu(clase, nombre, bf16=False):
+    """Carga en CPU, opcionalmente pasa a bf16 y luego a GPU (cabe junto a Ollama).
+
+    Sin CUDA se para, en vez de caer en la CPU sin avisar.
+    """
     import torch
 
-    del modelo
+    if not torch.cuda.is_available():
+        raise SystemExit("No se detecta GPU CUDA (¿driver o LD_LIBRARY_PATH?). Abortando.")
+    modelo = clase.from_pretrained(nombre, map_location="cpu")
+    if bf16:
+        modelo = modelo.to(torch.bfloat16)
+    return modelo.to("cuda").eval()
+
+
+def vaciar_gpu():
+    import torch
+
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -54,8 +68,7 @@ def diarizar(wavs):
     import torch
     from nemo.collections.asr.models import SortformerEncLabelModel
 
-    modelo = SortformerEncLabelModel.from_pretrained(DIAR_MODEL)
-    modelo.eval()
+    modelo = cargar_en_gpu(SortformerEncLabelModel, DIAR_MODEL)
     # Configuración "offline" (latencia muy alta) de la ficha del modelo.
     m = modelo.sortformer_modules
     m.chunk_len = 340
@@ -76,48 +89,73 @@ def diarizar(wavs):
             segmentos.append({"start": float(inicio), "end": float(fin), "speaker": hablante})
         resultado[wav] = segmentos
         n = len({s["speaker"] for s in segmentos})
-        print(f"[diar] {wav.stem}: {len(segmentos)} segmentos, {n} hablantes, {time.time() - t:.0f} s")
-    liberar(modelo)
+        print(
+            f"[diar] {wav.stem}: {len(segmentos)} segmentos, {n} hablantes, {time.time() - t:.0f} s"
+        )
+    del modelo
+    vaciar_gpu()
     return resultado
 
 
-def transcribir(wavs):
+def turnos_de(segmentos, hueco_max=1.0, duracion_max=30.0):
+    """Une segmentos seguidos del mismo hablante y parte los turnos largos.
+
+    Canary procesa cada turno de una vez: con trozos de ≤30 s la memoria de GPU queda acotada
+    sea cual sea la duración de la grabación.
+    """
+    turnos = []
+    for s in sorted(segmentos, key=lambda s: s["start"]):
+        ultimo = turnos[-1] if turnos else None
+        if (
+            ultimo
+            and ultimo["speaker"] == s["speaker"]
+            and s["start"] - ultimo["end"] <= hueco_max
+            and s["end"] - ultimo["start"] <= duracion_max
+        ):
+            ultimo["end"] = max(ultimo["end"], s["end"])
+        else:
+            turnos.append(dict(s))
+    partidos = []
+    for t in turnos:
+        inicio = t["start"]
+        while t["end"] - inicio > duracion_max:
+            partidos.append(
+                {"start": inicio, "end": inicio + duracion_max, "speaker": t["speaker"]}
+            )
+            inicio += duracion_max
+        partidos.append({"start": inicio, "end": t["end"], "speaker": t["speaker"]})
+    return [t for t in partidos if t["end"] - t["start"] >= 0.2]
+
+
+def transcribir(wavs, diar, margen=0.15):
+    import numpy as np
+    import soundfile as sf
     import torch
     from nemo.collections.asr.models import ASRModel
 
-    modelo = ASRModel.from_pretrained(model_name=ASR_MODEL)
-    modelo.eval()
+    modelo = cargar_en_gpu(ASRModel, ASR_MODEL, bf16=True)
     resultado = {}
     for wav in wavs:
         t = time.time()
-        with torch.inference_mode():
-            out = modelo.transcribe([str(wav)], source_lang="es", target_lang="es", timestamps=True)
-        palabras = [
-            {
-                "word": w.get("word", ""),
-                "start": float(w.get("start", w.get("start_offset", 0.0))),
-                "end": float(w.get("end", w.get("end_offset", 0.0))),
-            }
-            for w in out[0].timestamp["word"]
+        audio, sr = sf.read(str(wav), dtype="float32")
+        turnos = turnos_de(diar[wav])
+        trozos = [
+            np.ascontiguousarray(
+                audio[max(0, int((x["start"] - margen) * sr)) : int((x["end"] + margen) * sr)]
+            )
+            for x in turnos
         ]
-        resultado[wav] = palabras
-        print(f"[asr] {wav.stem}: {len(palabras)} palabras, {time.time() - t:.0f} s")
-    liberar(modelo)
+        with torch.inference_mode():
+            out = modelo.transcribe(trozos, source_lang="es", target_lang="es", batch_size=8)
+        for turno, hipotesis in zip(turnos, out, strict=True):
+            turno["text"] = (
+                hipotesis.text if hasattr(hipotesis, "text") else str(hipotesis)
+            ).strip()
+        resultado[wav] = [x for x in turnos if x["text"]]
+        print(f"[asr] {wav.stem}: {len(resultado[wav])} turnos, {time.time() - t:.0f} s")
+    del modelo
+    vaciar_gpu()
     return resultado
-
-
-def hablante_de(palabra, segmentos):
-    mejor, solape_max = None, 0.0
-    for s in segmentos:
-        solape = min(palabra["end"], s["end"]) - max(palabra["start"], s["start"])
-        if solape > solape_max:
-            mejor, solape_max = s["speaker"], solape
-    if mejor is None and segmentos:  # palabra fuera de cualquier segmento: el más cercano
-        medio = (palabra["start"] + palabra["end"]) / 2
-        mejor = min(
-            segmentos, key=lambda s: min(abs(medio - s["start"]), abs(medio - s["end"]))
-        )["speaker"]
-    return mejor or "?"
 
 
 def hhmmss(segundos):
@@ -125,20 +163,18 @@ def hhmmss(segundos):
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
-def a_markdown(nombre, palabras, segmentos):
+def a_markdown(nombre, turnos):
     numeros = {}  # speaker_0 → Hablante 1, en orden de aparición
-    turnos = []
-    for p in palabras:
-        h = hablante_de(p, segmentos)
-        numeros.setdefault(h, len(numeros) + 1)
-        if turnos and turnos[-1]["speaker"] == h:
-            turnos[-1]["words"].append(p["word"])
-        else:
-            turnos.append({"speaker": h, "start": p["start"], "words": [p["word"]]})
-    lineas = [f"# {nombre}", ""]
+    bloques = []  # turnos seguidos del mismo hablante se unen en un párrafo
     for t in turnos:
-        texto = " ".join(t["words"])
-        lineas += [f"**Hablante {numeros[t['speaker']]}** [{hhmmss(t['start'])}]: {texto}", ""]
+        numeros.setdefault(t["speaker"], len(numeros) + 1)
+        if bloques and bloques[-1]["speaker"] == t["speaker"]:
+            bloques[-1]["text"] += " " + t["text"]
+        else:
+            bloques.append(dict(t))
+    lineas = [f"# {nombre}", ""]
+    for b in bloques:
+        lineas += [f"**Hablante {numeros[b['speaker']]}** [{hhmmss(b['start'])}]: {b['text']}", ""]
     return "\n".join(lineas)
 
 
@@ -157,12 +193,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="transcribir-") as tmp:
         wavs = {a_wav(a.resolve(), tmp): a for a in args.audios}
         diar = diarizar(list(wavs))
-        asr = transcribir(list(wavs))
+        asr = transcribir(list(wavs), diar)
         for wav, original in wavs.items():
             base = args.out / original.stem
-            datos = {"segments": diar[wav], "words": asr[wav]}
+            datos = {"segments": diar[wav], "turns": asr[wav]}
             base.with_suffix(".json").write_text(json.dumps(datos, ensure_ascii=False, indent=1))
-            base.with_suffix(".md").write_text(a_markdown(original.stem, asr[wav], diar[wav]))
+            base.with_suffix(".md").write_text(a_markdown(original.stem, asr[wav]))
             print(f"[ok] {base.with_suffix('.md')}")
 
 

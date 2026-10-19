@@ -1893,6 +1893,8 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "nemo-toolkit", extra = ["asr", "cu13"] },
+    { name = "numpy" },
+    { name = "soundfile" },
     { name = "torch" },
 ]
 
@@ -1904,6 +1906,8 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "nemo-toolkit", extras = ["asr", "cu13"], git = "https://github.com/NVIDIA-NeMo/Speech.git?rev=029975080ef4816fcd675c02c5484e55647ec9e1" },
+    { name = "numpy" },
+    { name = "soundfile" },
     { name = "torch", marker = "sys_platform != 'linux'" },
     { name = "torch", marker = "sys_platform == 'linux'", index = "https://download.pytorch.org/whl/cu132" },
 ]

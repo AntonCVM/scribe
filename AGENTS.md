@@ -7,10 +7,14 @@ el audio son conversaciones con clientes y no sale de la máquina.
 
 1. `ffmpeg` convierte cada audio a WAV mono 16 kHz en un directorio temporal (se borra al salir).
 2. **Diarización** (quién habla y cuándo): `nvidia/Nemotron-3-Diarization`, hasta 8 hablantes.
-3. **ASR** (qué se dice): `nvidia/canary-1b-v2` con `source_lang=target_lang="es"` y marcas de
-   tiempo por palabra.
-4. Cada palabra se asigna al hablante cuyo segmento la solapa más; se agrupa en turnos.
-5. Salida en `salida/<nombre>.md` (legible) y `.json` (segmentos + palabras, para reprocesar).
+3. Los segmentos se unen en **turnos** por hablante (hueco ≤1 s) y se parten a ≤30 s.
+4. **ASR** (qué se dice): `nvidia/canary-1b-v2` en bf16, `source_lang=target_lang="es"`, turno a
+   turno. Así la memoria de GPU no depende de la duración: transcribir el archivo entero hace que
+   la atención del encoder no quepa junto a Ollama (OOM con ~7 GB libres).
+   Limitación: si dos personas se pisan, la voz de una puede colarse en el turno de la otra.
+5. Salida en `salida/<nombre>.md` (legible) y `.json` (segmentos + turnos, para reprocesar).
+
+Rendimiento medido (RTX 5090, oct. 2026): 34 min de audio en ~32 s (diarización 5 s, ASR 27 s).
 
 Código: `src/transcribir_reuniones/cli.py`.
 
@@ -27,6 +31,8 @@ Código: `src/transcribir_reuniones/cli.py`.
 
 - **Nunca** subir audio ni transcripciones al repo (están en `.gitignore`) ni a servicios externos.
 - No dejar copias de audio fuera de la carpeta de salida.
+- **Los agentes no leen el contenido de las transcripciones** (`salida/`): meterlo en el contexto
+  de un modelo en la nube rompe el "todo en local". Para verificar, solo estadísticas sin texto.
 - Avisar al usuario antes de ejecutar pruebas o instalar dependencias pesadas.
 - Los modelos se descargan en `VOICE_MODELS_DIR` (por defecto `./models`); ver
   `.env.local.example`. En la máquina del usuario es `~/models/voice`.
@@ -40,8 +46,12 @@ Código: `src/transcribir_reuniones/cli.py`.
 - PyTorch cu132 (extra `cu13` de NeMo), válido para Blackwell (sm_120).
 - En NixOS las ruedas de PyPI necesitan `LD_LIBRARY_PATH` con libstdc++, zlib y
   `/run/opengl-driver/lib`; lo pone el devShell.
-- VRAM: Ollama suele tener fijado un modelo y deja unos 7 GB libres; ambos modelos caben, pero se
-  cargan de uno en uno.
+- `TRITON_LIBCUDA_PATH=/run/opengl-driver/lib` (en el devShell): sin ella Triton busca libcuda
+  con `/sbin/ldconfig`, que NixOS no tiene, y la diarización falla al compilar flex_attention.
+- `.env.local` lo carga direnv; con `nix develop -c …` no se lee, así que hay que exportar
+  `VOICE_MODELS_DIR` a mano o los modelos acaban en `./models`.
+- VRAM: Ollama suele tener fijado un modelo y deja unos 7 GB libres; los modelos se cargan en CPU,
+  Canary pasa a bf16 y luego van a GPU, de uno en uno.
 
 ## Calidad
 
@@ -49,8 +59,9 @@ Código: `src/transcribir_reuniones/cli.py`.
 
 ## Pendiente
 
-- Primera ejecución real sin hacer: verificar el formato de salida de `diarize()` y las claves de
-  `timestamp["word"]` de Canary, y que `NEMO_CACHE_DIR` se respeta.
-- NeMo/lhotse puede crear `~/.lhotse/` vacío; comprobar y, si pasa, buscar cómo redirigirlo.
+- Revisión humana de la calidad (hablantes bien separados, errores de palabras) en la grabación 43.
+- Si se pisan mucho: probar ASR del archivo entero con atención local o liberar VRAM de Ollama.
+- lhotse crea `~/.lhotse/tools/` vacío al importarse (ruta fija en `lhotse/tools/env.py`, sin
+  variable para cambiarla). Inofensivo; se puede borrar tras usarlo.
 - Alternativa sin Python a evaluar: NeMo-Speech.cpp (`nemo-speech transcribe x.wav --diarize`),
   si soporta Canary.

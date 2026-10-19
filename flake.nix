@@ -21,6 +21,9 @@
         UV_PYTHON = "${pkgs.python312}/bin/python3.12";
         UV_PYTHON_DOWNLOADS = "never";
 
+        # Triton (torch.compile) busca libcuda con /sbin/ldconfig, que NixOS no tiene.
+        TRITON_LIBCUDA_PATH = "/run/opengl-driver/lib";
+
         # Las ruedas de PyPI (torch, etc.) esperan libstdc++/zlib de un Linux normal,
         # y libcuda está en /run/opengl-driver/lib en NixOS.
         shellHook = ''
