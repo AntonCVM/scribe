@@ -319,10 +319,33 @@ def a_markdown(nombre, turnos):
     return "\n".join(lineas)
 
 
+def corregir_jsons(jsons, modelo=None, glosario=None):
+    """Paso LLM sobre transcripciones ya guardadas: escribe `<nombre>.corregido.md`."""
+    from transcribir_reuniones.correccion import corregir
+
+    datos = {j: json.loads(j.read_text()) for j in jsons}
+    corregidos = corregir({j.stem: d["turns"] for j, d in datos.items()}, modelo, glosario)
+    for j, d in datos.items():
+        d["turns_corregidos"] = corregidos[j.stem]
+        j.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+        md = j.with_name(f"{j.stem}.corregido.md")
+        md.write_text(a_markdown(j.stem, corregidos[j.stem]))
+        print(f"[ok] {md}")
+
+
+def opciones_llm(ap):
+    ap.add_argument("--llm", help="modelo de Ollama para la corrección (por defecto qwen3.8 q6)")
+    ap.add_argument("--glosario", help="términos y nombres propios, separados por comas")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("audios", type=Path, nargs="+", help="audios de entrada (m4a, mp3, wav…)")
     ap.add_argument("--out", type=Path, default=Path("salida"), help="carpeta de salida")
+    ap.add_argument(
+        "--corregir", action="store_true", help="al final, corregir con un LLM local (Ollama)"
+    )
+    opciones_llm(ap)
     args = ap.parse_args()
 
     modelos = configurar_caches()
@@ -330,8 +353,10 @@ def main():
     comprobar_gpu()
     args.out.mkdir(parents=True, exist_ok=True)
 
+    # Una etapa tras otra para todos los audios: cada modelo se carga una sola vez.
     # Los WAV intermedios viven en un directorio temporal que se borra al salir,
     # también si algo falla: son audio de clientes y no deben quedar copias.
+    jsons = []
     with tempfile.TemporaryDirectory(prefix="transcribir-") as tmp:
         wavs = {a_wav(a.resolve(), tmp): a for a in args.audios}
         diar = diarizar(list(wavs))
@@ -340,9 +365,21 @@ def main():
             base = args.out / original.stem
             turnos = turnos_de(asr[wav], diar[wav])
             datos = {"segments": diar[wav], "words": asr[wav], "turns": turnos}
-            base.with_suffix(".json").write_text(json.dumps(datos, ensure_ascii=False, indent=1))
+            j = base.with_suffix(".json")
+            j.write_text(json.dumps(datos, ensure_ascii=False, indent=1))
             base.with_suffix(".md").write_text(a_markdown(original.stem, turnos))
+            jsons.append(j)
             print(f"[ok] {base.with_suffix('.md')}")
+    if args.corregir:
+        corregir_jsons(jsons, args.llm, args.glosario)
+
+
+def main_corregir():
+    ap = argparse.ArgumentParser(description="Corrige con un LLM local transcripciones ya hechas")
+    ap.add_argument("jsons", type=Path, nargs="+", help="salida/<nombre>.json de transcribir")
+    opciones_llm(ap)
+    args = ap.parse_args()
+    corregir_jsons(args.jsons, args.llm, args.glosario)
 
 
 if __name__ == "__main__":

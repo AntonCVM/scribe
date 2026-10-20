@@ -18,6 +18,13 @@ cp .env.local.example .env.local   # opcional: dónde guardar los modelos (VOICE
 uv run transcribir --out salida reunion1.m4a reunion2.m4a
 ```
 
+Con `--corregir --glosario "Nombre, Empresa, término"` añade una pasada de corrección con un
+LLM local vía [Ollama](https://ollama.com) (por defecto `qwen3.8:27b-q6-mtp`, cambiable con `--llm`;
+`OLLAMA_HOST` si no está en `localhost:11434`) → `salida/reunion1.corregido.md`. Para corregir
+transcripciones ya hechas: `uv run transcribir-corregir salida/reunion1.json`.
+
+Hacen falta ~12 GB de VRAM libres; si Ollama tiene un modelo fijado en memoria, libéralo antes.
+
 Resultado: `salida/reunion1.md` con líneas `**Hablante N** [hh:mm:ss]: texto`, y un `.json`
 con los segmentos de cada hablante y las palabras con sus tiempos.
 

@@ -16,13 +16,24 @@ el audio son conversaciones con clientes y no sale de la máquina.
    frase entera es de quien tenga ≥70 % de su tiempo; si nadie domina, palabra a palabra. Islas
    de ≤2 palabras entre el mismo hablante se absorben. Se recortan bucles ("no, no, no, …").
 6. Salida en `salida/<nombre>.md` (legible) y `.json` (segmentos, palabras y turnos).
+7. **Opcional, `--corregir`**: un LLM local de Ollama (`qwen3.8:27b-q6-mtp`, sin thinking,
+   temperatura 0) corrige errores de reconocimiento evidentes y puntuación →
+   `<nombre>.corregido.md`. Bloques de ~600 palabras con salida JSON validada por esquema (mismo
+   número de turnos); se descarta una línea si cambia demasiado (similitud <0,6) o un bloque si
+   no cuadra. `--glosario` con nombres y términos de la reunión mejora mucho el resultado; sin
+   explicaciones entre paréntesis (las copiaba). Código: `correccion.py`. También suelto:
+   `transcribir-corregir salida/<nombre>.json` (no repite el ASR).
+
+**Una etapa tras otra para todos los audios**: cada modelo se carga una sola vez por ejecución
+(diarización → ASR → LLM) y al terminar el LLM se descarga (`keep_alive: 0`).
 
 Enfoques descartados (medidos en la grabación 43):
 - **Turno a turno** (transcribir cada segmento de la diarización): duplicaba frases cuando se
   pisan y en trozos de <1 s inventaba texto ("Gracias." ×22, bucles).
 - **Archivo entero**: no cabe en VRAM (atención cuadrática) y tampoco con Ollama cargado.
 
-Rendimiento medido (RTX 5090, oct. 2026): 34 min de audio en ~50 s (diarización 6 s, ASR 41 s).
+Rendimiento medido (RTX 5090, oct. 2026): 34 min de audio en ~50 s (diarización 6 s, ASR 41 s);
+corrección LLM ~65 s más.
 
 Código: `src/transcribir_reuniones/cli.py`.
 
@@ -69,7 +80,8 @@ Código: `src/transcribir_reuniones/cli.py`.
 
 - Grabaciones con más solape de voces: medir con las mismas métricas (huecos de voz sin texto,
   duplicados, turnos de ≤2 palabras) y ajustar `pausa`/`dominio`/`isla` si hace falta.
-- Posible paso de corrección con un LLM local (ver conversación de diseño en el commit).
+- Corrección LLM: es conservadora a propósito (pierde alguna corrección buena); si se quiere
+  más agresiva, subir el umbral con cuidado y revisar los cambios con un diff por palabras.
 - lhotse crea `~/.lhotse/tools/` vacío al importarse (ruta fija en `lhotse/tools/env.py`, sin
   variable para cambiarla). Inofensivo; se puede borrar tras usarlo.
 - Alternativa sin Python a evaluar: NeMo-Speech.cpp (`nemo-speech transcribe x.wav --diarize`),
