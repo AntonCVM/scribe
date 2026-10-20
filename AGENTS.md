@@ -7,14 +7,22 @@ el audio son conversaciones con clientes y no sale de la máquina.
 
 1. `ffmpeg` convierte cada audio a WAV mono 16 kHz en un directorio temporal (se borra al salir).
 2. **Diarización** (quién habla y cuándo): `nvidia/Nemotron-3-Diarization`, hasta 8 hablantes.
-3. Los segmentos se unen en **turnos** por hablante (hueco ≤1 s) y se parten a ≤30 s.
-4. **ASR** (qué se dice): `nvidia/canary-1b-v2` en bf16, `source_lang=target_lang="es"`, turno a
-   turno. Así la memoria de GPU no depende de la duración: transcribir el archivo entero hace que
-   la atención del encoder no quepa junto a Ollama (OOM con ~7 GB libres).
-   Limitación: si dos personas se pisan, la voz de una puede colarse en el turno de la otra.
-5. Salida en `salida/<nombre>.md` (legible) y `.json` (segmentos + turnos, para reprocesar).
+3. La grabación se parte en **ventanas de ≤40 s cortando en silencios** (40 s es el máximo con el
+   que se entrenó Canary; con 60 s se saltaba trozos).
+4. **ASR** (qué se dice): `nvidia/canary-1b-v2` en fp32, `source_lang=target_lang="es"`, con
+   tiempos por palabra. A veces devuelve texto pero la alineación de tiempos vacía: se parte la
+   ventana por un silencio y se reintenta (último recurso: reparto uniforme, con `[aviso]`).
+5. **Hablante de cada palabra**: por frases (cortadas en puntuación final o pausas ≥0,5 s), la
+   frase entera es de quien tenga ≥70 % de su tiempo; si nadie domina, palabra a palabra. Islas
+   de ≤2 palabras entre el mismo hablante se absorben. Se recortan bucles ("no, no, no, …").
+6. Salida en `salida/<nombre>.md` (legible) y `.json` (segmentos, palabras y turnos).
 
-Rendimiento medido (RTX 5090, oct. 2026): 34 min de audio en ~32 s (diarización 5 s, ASR 27 s).
+Enfoques descartados (medidos en la grabación 43):
+- **Turno a turno** (transcribir cada segmento de la diarización): duplicaba frases cuando se
+  pisan y en trozos de <1 s inventaba texto ("Gracias." ×22, bucles).
+- **Archivo entero**: no cabe en VRAM (atención cuadrática) y tampoco con Ollama cargado.
+
+Rendimiento medido (RTX 5090, oct. 2026): 34 min de audio en ~50 s (diarización 6 s, ASR 41 s).
 
 Código: `src/transcribir_reuniones/cli.py`.
 
@@ -50,8 +58,8 @@ Código: `src/transcribir_reuniones/cli.py`.
   con `/sbin/ldconfig`, que NixOS no tiene, y la diarización falla al compilar flex_attention.
 - `.env.local` lo carga direnv; con `nix develop -c …` no se lee, así que hay que exportar
   `VOICE_MODELS_DIR` a mano o los modelos acaban en `./models`.
-- VRAM: Ollama suele tener fijado un modelo y deja unos 7 GB libres; los modelos se cargan en CPU,
-  Canary pasa a bf16 y luego van a GPU, de uno en uno.
+- VRAM: hacen falta ~12 GB libres (el script lo comprueba al arrancar). Ollama suele tener fijado
+  un modelo de ~23 GB: liberarlo con `ollama-ctl pin off` antes de transcribir.
 
 ## Calidad
 
@@ -59,8 +67,9 @@ Código: `src/transcribir_reuniones/cli.py`.
 
 ## Pendiente
 
-- Revisión humana de la calidad (hablantes bien separados, errores de palabras) en la grabación 43.
-- Si se pisan mucho: probar ASR del archivo entero con atención local o liberar VRAM de Ollama.
+- Grabaciones con más solape de voces: medir con las mismas métricas (huecos de voz sin texto,
+  duplicados, turnos de ≤2 palabras) y ajustar `pausa`/`dominio`/`isla` si hace falta.
+- Posible paso de corrección con un LLM local (ver conversación de diseño en el commit).
 - lhotse crea `~/.lhotse/tools/` vacío al importarse (ruta fija en `lhotse/tools/env.py`, sin
   variable para cambiarla). Inofensivo; se puede borrar tras usarlo.
 - Alternativa sin Python a evaluar: NeMo-Speech.cpp (`nemo-speech transcribe x.wav --diarize`),

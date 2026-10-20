@@ -7,6 +7,7 @@ Cada palabra se asigna al hablante cuyo segmento la solapa más.
 
 import argparse
 import gc
+import itertools
 import json
 import os
 import subprocess
@@ -104,40 +105,84 @@ def diarizar(wavs):
     return resultado
 
 
-def turnos_de(segmentos, hueco_max=1.0, duracion_max=30.0):
-    """Une segmentos seguidos del mismo hablante y parte los turnos largos.
-
-    Canary procesa cada turno de una vez: con trozos de ≤30 s la memoria de GPU queda acotada
-    sea cual sea la duración de la grabación.
-    """
-    turnos = []
+def tramos_de_voz(segmentos):
+    """Unión de los segmentos de todos los hablantes: los intervalos en que alguien habla."""
+    tramos = []
     for s in sorted(segmentos, key=lambda s: s["start"]):
-        ultimo = turnos[-1] if turnos else None
-        if (
-            ultimo
-            and ultimo["speaker"] == s["speaker"]
-            and s["start"] - ultimo["end"] <= hueco_max
-            and s["end"] - ultimo["start"] <= duracion_max
-        ):
-            ultimo["end"] = max(ultimo["end"], s["end"])
+        if tramos and s["start"] <= tramos[-1][1]:
+            tramos[-1][1] = max(tramos[-1][1], s["end"])
         else:
-            turnos.append(dict(s))
-    partidos = []
-    for t in turnos:
-        inicio = t["start"]
-        while t["end"] - inicio > duracion_max:
-            partidos.append(
-                {"start": inicio, "end": inicio + duracion_max, "speaker": t["speaker"]}
-            )
-            inicio += duracion_max
-        partidos.append({"start": inicio, "end": t["end"], "speaker": t["speaker"]})
-    return [t for t in partidos if t["end"] - t["start"] >= 0.2]
+            tramos.append([s["start"], s["end"]])
+    return tramos
 
 
-def transcribir(wavs, diar, margen=0.15):
-    import numpy as np
-    import soundfile as sf
+def ventanas_de(segmentos, duracion, maximo=40.0):
+    """Parte la grabación en ventanas de ≤`maximo` s cortando en silencios (nadie habla).
+
+    Cada palabra se transcribe una sola vez y con contexto, y la memoria de GPU queda
+    acotada sea cual sea la duración. 40 s es la duración máxima con la que se entrenó
+    Canary. Solo si alguien habla más de `maximo` s sin ninguna pausa se corta a mitad de voz.
+    """
+    ventanas, inicio, fin_voz = [], 0.0, None
+    for a, b in tramos_de_voz(segmentos):
+        if fin_voz is not None and b - inicio > maximo:
+            corte = (fin_voz + a) / 2  # mitad del silencio
+            ventanas.append((inicio, corte))
+            inicio = corte
+        while b - inicio > maximo:  # monólogo sin pausas: corte duro
+            ventanas.append((inicio, inicio + maximo))
+            inicio += maximo
+        fin_voz = b
+    ventanas.append((inicio, duracion))
+    return [(a, b) for a, b in ventanas if b - a > 0.1]
+
+
+def corte_central(segmentos, a, b):
+    """El punto de silencio dentro de (a, b) más cercano al centro; si no hay, el centro."""
+    centro = (a + b) / 2
+    tramos = [t for t in tramos_de_voz(segmentos) if t[1] > a and t[0] < b]
+    silencios = [(x[1] + y[0]) / 2 for x, y in itertools.pairwise(tramos) if a < x[1] < y[0] < b]
+    return min(silencios, key=lambda c: abs(c - centro), default=centro)
+
+
+def transcribir_ventana(modelo, audio, sr, segmentos, a, b):
+    """Palabras con tiempos absolutos de la ventana (a, b).
+
+    A veces Canary devuelve el texto pero la alineación de tiempos sale vacía (visto en
+    ventanas con mucho solape de voces). Entonces se parte la ventana en dos por un silencio
+    y se reintenta; si ni así, se reparten las palabras uniformemente y se avisa.
+    """
     import torch
+
+    with torch.inference_mode():
+        (hip,) = modelo.transcribe(
+            [audio[int(a * sr) : int(b * sr)]],
+            source_lang="es",
+            target_lang="es",
+            timestamps=True,
+            batch_size=1,
+            verbose=False,
+        )
+    con_tiempo = hip.timestamp["word"]
+    texto = hip.text.split()
+    if con_tiempo or not texto:
+        return [
+            {"word": w["word"], "start": a + w["start"], "end": a + w["end"]} for w in con_tiempo
+        ]
+    if b - a > 8:
+        c = corte_central(segmentos, a, b)
+        return transcribir_ventana(modelo, audio, sr, segmentos, a, c) + transcribir_ventana(
+            modelo, audio, sr, segmentos, c, b
+        )
+    print(f"[aviso] {a:.0f}-{b:.0f} s: sin tiempos por palabra, repartidos uniformemente")
+    paso = (b - a) / len(texto)
+    return [
+        {"word": w, "start": a + i * paso, "end": a + (i + 1) * paso} for i, w in enumerate(texto)
+    ]
+
+
+def transcribir(wavs, diar):
+    import soundfile as sf
     from nemo.collections.asr.models import ASRModel
 
     modelo = cargar_en_gpu(ASRModel, ASR_MODEL)
@@ -145,24 +190,119 @@ def transcribir(wavs, diar, margen=0.15):
     for wav in wavs:
         t = time.time()
         audio, sr = sf.read(str(wav), dtype="float32")
-        turnos = turnos_de(diar[wav])
-        trozos = [
-            np.ascontiguousarray(
-                audio[max(0, int((x["start"] - margen) * sr)) : int((x["end"] + margen) * sr)]
-            )
-            for x in turnos
-        ]
-        with torch.inference_mode():
-            out = modelo.transcribe(trozos, source_lang="es", target_lang="es", batch_size=8)
-        for turno, hipotesis in zip(turnos, out, strict=True):
-            turno["text"] = (
-                hipotesis.text if hasattr(hipotesis, "text") else str(hipotesis)
-            ).strip()
-        resultado[wav] = [x for x in turnos if x["text"]]
-        print(f"[asr] {wav.stem}: {len(resultado[wav])} turnos, {time.time() - t:.0f} s")
+        ventanas = ventanas_de(diar[wav], len(audio) / sr)
+        palabras = []
+        for a, b in ventanas:
+            palabras += transcribir_ventana(modelo, audio, sr, diar[wav], a, b)
+        resultado[wav] = palabras
+        print(
+            f"[asr] {wav.stem}: {len(ventanas)} ventanas, {len(palabras)} palabras, "
+            f"{time.time() - t:.0f} s"
+        )
     del modelo
     vaciar_gpu()
     return resultado
+
+
+def solapes(palabra, segmentos):
+    """Segundos de la palabra que caen en cada hablante. Si ninguno, el más cercano con 0."""
+    por_hablante = {}
+    for s in segmentos:
+        solape = min(palabra["end"], s["end"]) - max(palabra["start"], s["start"])
+        if solape > 0:
+            por_hablante[s["speaker"]] = por_hablante.get(s["speaker"], 0.0) + solape
+    if not por_hablante and segmentos:
+        medio = (palabra["start"] + palabra["end"]) / 2
+        cercano = min(segmentos, key=lambda s: min(abs(medio - s["start"]), abs(medio - s["end"])))
+        por_hablante[cercano["speaker"]] = 0.0
+    return por_hablante or {"?": 0.0}
+
+
+def sin_bucles(palabras, maximo=4):
+    """Recorta repeticiones degeneradas del decodificador ("no, no, no, no, no, …")."""
+    limpias, racha = [], 0
+    for p in palabras:
+        igual = (
+            limpias
+            and p["word"].strip(",.¿?¡!").lower() == limpias[-1]["word"].strip(",.¿?¡!").lower()
+        )
+        racha = racha + 1 if igual else 1
+        if racha <= maximo:
+            limpias.append(p)
+    return limpias
+
+
+def frases_de(palabras, pausa=0.5):
+    """Agrupa palabras en frases: corta tras puntuación final o en pausas de ≥`pausa` s.
+
+    Canary a veces no puntúa tramos largos; sin cortar en pausas, una "frase" podría abarcar
+    a varios hablantes y el voto por frase se la daría entera al dominante.
+    """
+    frases, actual = [], []
+    for p, siguiente in zip(palabras, palabras[1:] + [None], strict=True):
+        actual.append(p)
+        fin_frase = p["word"].rstrip("\"'»)").endswith((".", "?", "!", "…"))
+        if fin_frase or siguiente is None or siguiente["start"] - p["end"] >= pausa:
+            frases.append(actual)
+            actual = []
+    return frases
+
+
+def asignar_hablantes(palabras, segmentos, dominio=0.7, isla=2):
+    """Hablante de cada palabra, suavizado.
+
+    Los bordes de la diarización no son exactos a nivel de palabra, así que una frase se
+    asigna entera a quien tenga ≥`dominio` de su tiempo; si nadie domina (se pisan de
+    verdad) se queda palabra a palabra. Después, islas de ≤`isla` palabras entre dos tramos
+    del mismo hablante pasan a ese hablante.
+    """
+    hablantes = []
+    for frase in frases_de(palabras):
+        por_palabra = [solapes(p, segmentos) for p in frase]
+        total = {}
+        for d in por_palabra:
+            for h, x in d.items():
+                total[h] = total.get(h, 0.0) + x
+        suma = sum(total.values())
+        lider = max(total, key=total.get)
+        if suma > 0 and total[lider] / suma >= dominio:
+            hablantes += [lider] * len(frase)
+        else:
+            hablantes += [max(d, key=d.get) for d in por_palabra]
+    # islas: runs cortos encajados entre el mismo hablante
+    runs = []
+    for h in hablantes:
+        if runs and runs[-1][0] == h:
+            runs[-1][1] += 1
+        else:
+            runs.append([h, 1])
+    for i in range(1, len(runs) - 1):
+        if runs[i][1] <= isla and runs[i - 1][0] == runs[i + 1][0]:
+            runs[i][0] = runs[i - 1][0]
+    return [h for h, n in runs for _ in range(n)]
+
+
+def turnos_de(palabras, segmentos):
+    """Asigna cada palabra a su hablante y agrupa las seguidas del mismo en turnos."""
+    palabras = sin_bucles(palabras)
+    turnos = []
+    for p, h in zip(palabras, asignar_hablantes(palabras, segmentos), strict=True):
+        if turnos and turnos[-1]["speaker"] == h:
+            turnos[-1]["words"].append(p["word"])
+            turnos[-1]["end"] = p["end"]
+        else:
+            turnos.append(
+                {"speaker": h, "start": p["start"], "end": p["end"], "words": [p["word"]]}
+            )
+    return [
+        {
+            "speaker": t["speaker"],
+            "start": t["start"],
+            "end": t["end"],
+            "text": " ".join(t["words"]),
+        }
+        for t in turnos
+    ]
 
 
 def hhmmss(segundos):
@@ -172,16 +312,10 @@ def hhmmss(segundos):
 
 def a_markdown(nombre, turnos):
     numeros = {}  # speaker_0 → Hablante 1, en orden de aparición
-    bloques = []  # turnos seguidos del mismo hablante se unen en un párrafo
-    for t in turnos:
-        numeros.setdefault(t["speaker"], len(numeros) + 1)
-        if bloques and bloques[-1]["speaker"] == t["speaker"]:
-            bloques[-1]["text"] += " " + t["text"]
-        else:
-            bloques.append(dict(t))
     lineas = [f"# {nombre}", ""]
-    for b in bloques:
-        lineas += [f"**Hablante {numeros[b['speaker']]}** [{hhmmss(b['start'])}]: {b['text']}", ""]
+    for t in turnos:
+        n = numeros.setdefault(t["speaker"], len(numeros) + 1)
+        lineas += [f"**Hablante {n}** [{hhmmss(t['start'])}]: {t['text']}", ""]
     return "\n".join(lineas)
 
 
@@ -204,9 +338,10 @@ def main():
         asr = transcribir(list(wavs), diar)
         for wav, original in wavs.items():
             base = args.out / original.stem
-            datos = {"segments": diar[wav], "turns": asr[wav]}
+            turnos = turnos_de(asr[wav], diar[wav])
+            datos = {"segments": diar[wav], "words": asr[wav], "turns": turnos}
             base.with_suffix(".json").write_text(json.dumps(datos, ensure_ascii=False, indent=1))
-            base.with_suffix(".md").write_text(a_markdown(original.stem, asr[wav]))
+            base.with_suffix(".md").write_text(a_markdown(original.stem, turnos))
             print(f"[ok] {base.with_suffix('.md')}")
 
 
