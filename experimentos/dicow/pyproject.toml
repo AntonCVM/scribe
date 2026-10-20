@@ -1,0 +1,26 @@
+[project]
+name = "experimento-dicow"
+version = "0.1.0"
+description = "Experimento: DiCoW (Whisper condicionado por diarización) sobre la diarización de Nemotron"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  # El código remoto de DiCoW_v3_MLC (trust_remote_code) se escribió para transformers 4.42;
+  # el entorno principal usa 5.x (NeMo), por eso este entorno va aparte.
+  "transformers==4.42.4",  # la de config.json de DiCoW_v3_MLC
+  "torch==2.12.0",  # la misma que el entorno principal: se comparte desde la caché de uv
+  "numpy",
+  "pandas",
+  "soundfile",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132", marker = "sys_platform == 'linux'" }
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
