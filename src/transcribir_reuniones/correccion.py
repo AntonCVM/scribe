@@ -27,7 +27,8 @@ corregido, en el mismo orden y con exactamente el mismo número de turnos.
 Corrige SOLO:
 - Palabras mal reconocidas cuando el contexto deja claro cuál era la correcta
   (p. ej. "planes de habilidad" → "planes de viabilidad" si se habla de microcréditos).
-- Puntuación, mayúsculas y tildes.
+- Puntuación, mayúsculas y tildes. Si el turno llega sin puntuación ni mayúsculas (pasa con
+  algunos modelos de reconocimiento), añádelas.
 
 NO hagas nunca:
 - Resumir, reformular, mejorar el estilo ni quitar muletillas, repeticiones o frases a medias:
@@ -144,6 +145,23 @@ def _chat(host, modelo, sistema, usuario, esquema, campo):
     return json.loads(r["message"]["content"])[campo]
 
 
+def _chat_texto(host, modelo, sistema, usuario):
+    r = _peticion(
+        f"{host}/api/chat",
+        {
+            "model": modelo,
+            "messages": [
+                {"role": "system", "content": sistema},
+                {"role": "user", "content": usuario},
+            ],
+            "think": False,
+            "stream": False,
+            "options": {"temperature": 0.2, "num_ctx": 16384, "num_predict": 4096},
+        },
+    )
+    return r["message"]["content"].strip()
+
+
 def extraer_glosario(host, modelo, turnos_por_archivo, semilla=(), max_palabras=2500):
     """Glosario común del lote: términos por fragmento y una consolidación final."""
     t0 = time.time()
@@ -179,6 +197,23 @@ def extraer_glosario(host, modelo, turnos_por_archivo, semilla=(), max_palabras=
     return glosario
 
 
+def host_ollama():
+    host = os.environ.get("OLLAMA_HOST") or "http://localhost:11434"
+    return host if host.startswith("http") else f"http://{host}"
+
+
+def descargar(modelo=None):
+    """Descarga el LLM de la VRAM al terminar la etapa (si Ollama no lo tiene fijado)."""
+    try:
+        _peticion(
+            f"{host_ollama()}/api/generate",
+            {"model": modelo or LLM_POR_DEFECTO, "keep_alive": 0},
+            timeout=60,
+        )
+    except OSError:
+        pass
+
+
 def corregir(turnos_por_archivo, modelo=None, semilla=(), auto=True):
     """Glosario común + corrección de todo el lote con una sola carga del LLM.
 
@@ -186,9 +221,7 @@ def corregir(turnos_por_archivo, modelo=None, semilla=(), auto=True):
 
     Devuelve ({archivo: turnos corregidos}, glosario).
     """
-    host = os.environ.get("OLLAMA_HOST") or "http://localhost:11434"
-    if not host.startswith("http"):
-        host = f"http://{host}"
+    host = host_ollama()
     modelo = modelo or LLM_POR_DEFECTO
     if auto:
         glosario = extraer_glosario(host, modelo, turnos_por_archivo, semilla)
@@ -238,8 +271,82 @@ def corregir(turnos_por_archivo, modelo=None, semilla=(), auto=True):
             f"[llm] {archivo}: {cambiadas} cambios aceptados, {rechazadas} rechazados, "
             f"{bloques_fallidos} bloques fallidos, {time.time() - t0:.0f} s"
         )
-    try:  # descargar el modelo: deja la VRAM libre al terminar
-        _peticion(f"{host}/api/generate", {"model": modelo, "keep_alive": 0}, timeout=60)
-    except OSError:
-        pass
     return resultado, glosario
+
+
+NOTAS_FRAGMENTO = """\
+Lees un fragmento de la transcripción automática de una reunión en español (puede tener errores
+de reconocimiento). Cada línea es "[hh:mm:ss] Hablante: texto". Toma notas para redactar después
+el acta, en viñetas breves y con la hora entre corchetes:
+- Temas tratados.
+- Decisiones tomadas.
+- Tareas o compromisos (quién, qué, plazo si se dice).
+- Datos concretos: cifras, fechas, nombres de herramientas, organismos, programas.
+- Preguntas o asuntos que quedan abiertos.
+- Pistas sobre quién es cada hablante (nombre si alguien le llama, rol, organización).
+Usa solo lo que está en el fragmento; no inventes. Si algo no se entiende, omítelo.
+"""
+
+ACTA = """\
+Redactas el acta de una reunión en español de España a partir de notas tomadas por fragmentos.
+Formato Markdown, exactamente con estas secciones:
+
+## Participantes
+Cada hablante con su etiqueta tal cual (p. ej. "Hablante 2") y, si las notas lo permiten, nombre,
+rol u organización. No inventes nombres.
+## Resumen
+5–10 líneas: para qué fue la reunión y qué salió de ella.
+## Temas tratados
+## Decisiones
+## Tareas y próximos pasos
+Tabla: Responsable | Tarea | Plazo | Referencia ([hh:mm:ss]). Si no se sabe el responsable o el
+plazo, "sin asignar" / "—".
+## Datos y cifras mencionados
+## Cuestiones abiertas
+
+Reglas: solo información presente en las notas; nada inventado ni supuesto. Mantén las horas de
+referencia. Si una sección queda vacía, escribe "Nada destacable".
+"""
+
+
+def generar_actas(lineas_por_archivo, modelo=None, glosario=(), max_palabras=3000):
+    """Acta por reunión: notas por fragmentos y síntesis final, con el LLM ya cargado.
+
+    `lineas_por_archivo`: {archivo: ["[hh:mm:ss] Hablante N: texto", ...]}.
+    Devuelve {archivo: markdown}.
+    """
+    host = host_ollama()
+    modelo = modelo or LLM_POR_DEFECTO
+    extra = (
+        f"\nTérminos y nombres propios de estas reuniones: {', '.join(glosario)}\n"
+        if glosario
+        else ""
+    )
+    actas = {}
+    for archivo, lineas in lineas_por_archivo.items():
+        t0 = time.time()
+        fragmentos, actual, n = [], [], 0
+        for linea in lineas:
+            actual.append(linea)
+            n += len(linea.split())
+            if n >= max_palabras:
+                fragmentos.append(actual)
+                actual, n = [], 0
+        if actual:
+            fragmentos.append(actual)
+        notas = []
+        for k, frag in enumerate(fragmentos, 1):
+            try:
+                notas.append(
+                    f"### Fragmento {k}\n"
+                    + _chat_texto(host, modelo, NOTAS_FRAGMENTO + extra, "\n".join(frag))
+                )
+            except (OSError, KeyError, ValueError) as e:
+                print(f"[llm] {archivo}: notas del fragmento {k} fallidas ({e})")
+        try:
+            actas[archivo] = _chat_texto(host, modelo, ACTA + extra, "\n\n".join(notas))
+        except (OSError, KeyError, ValueError) as e:
+            print(f"[llm] {archivo}: acta fallida ({e})")
+            continue
+        print(f"[llm] {archivo}: acta ({len(fragmentos)} fragmentos), {time.time() - t0:.0f} s")
+    return actas

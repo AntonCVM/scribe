@@ -1,21 +1,23 @@
-"""Experimento: transcribir con DiCoW usando la diarización de Nemotron ya calculada.
+"""Etapa ASR con DiCoW para un lote de grabaciones ya diarizadas (un solo arranque del modelo).
 
 DiCoW (BUT-FIT, https://github.com/BUTSpeechFIT/DiCoW) es Whisper large-v3-turbo condicionado
 por máscaras de diarización (silencio / objetivo / otro / solape): transcribe la grabación una
 vez por hablante, así que recupera lo que dice cada uno aunque se pisen. Las máscaras STNO se
 construyen como en su `pipeline.py` (Apache-2.0).
 
-Uso (desde esta carpeta):
-    uv run python dicow_desde_json.py AUDIO.m4a ../../salida/AUDIO.json --out ../../salida
-Escribe `<nombre>.dicow.md` y `<nombre>.dicow.json` (turnos con el mismo formato que el
-pipeline principal) para compararlos.
+Va en su propio entorno porque el código remoto de DiCoW_v3_MLC exige transformers 4.42 y el
+entorno principal (NeMo) usa 5.x. El programa principal lo lanza así:
+
+    uv run --project dicow python dicow/dicow_lote.py MANIFIESTO.json
+
+MANIFIESTO: {"items": [{"wav": "...16 kHz mono...", "segments": [...], "salida": "x.json"}]}
+Cada `salida` recibe {"turns": [{"speaker", "start", "end", "text"}, ...]} ordenados por inicio.
 """
 
 import argparse
+import functools
 import json
 import os
-import subprocess
-import tempfile
 import time
 from pathlib import Path
 
@@ -23,24 +25,13 @@ MODELO = "BUT-FIT/DiCoW_v3_MLC"  # afinado en MLC-SLM (multilingüe, incluye esp
 REVISION = "99c64e8dc409a158816e808a1ee556cdfd0af51c"  # código remoto revisado
 FPS = 50  # tramas por segundo de las máscaras (salida del encoder de Whisper)
 
+print = functools.partial(print, flush=True)
+
 
 def configurar_caches():
     base = Path(os.environ.get("VOICE_MODELS_DIR") or "models").resolve()
     os.environ.setdefault("HF_HUB_CACHE", str(base))
     os.environ.setdefault("HF_XET_CACHE", str(base / ".xet-cache"))
-
-
-def leer_audio(ruta, tmp):
-    import soundfile as sf
-
-    wav = Path(tmp) / "audio.wav"
-    subprocess.run(
-        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(ruta),
-         "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)],
-        check=True,
-    )  # fmt: skip
-    audio, _ = sf.read(str(wav), dtype="float32")
-    return audio
 
 
 def mascaras_stno(segmentos, hablantes, n_tramas):
@@ -79,21 +70,10 @@ def mapa_mayusculas(tokenizer):
             tokenizer.upper_cased_tokens[i] = index
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("audio", type=Path)
-    ap.add_argument("diarizacion", type=Path, help="JSON del pipeline principal (segments)")
-    ap.add_argument("--out", type=Path, default=Path("."))
-    args = ap.parse_args()
-    configurar_caches()
-
+def cargar():
     import torch
     from transformers import AutoFeatureExtractor, AutoModelForSpeechSeq2Seq, AutoTokenizer
 
-    segmentos = json.loads(args.diarizacion.read_text())["segments"]
-    hablantes = sorted({s["speaker"] for s in segmentos})
-
-    t0 = time.time()
     modelo = AutoModelForSpeechSeq2Seq.from_pretrained(
         MODELO, revision=REVISION, trust_remote_code=True
     )
@@ -102,9 +82,18 @@ def main():
     mapa_mayusculas(tok)
     modelo.set_tokenizer(tok)
     modelo = modelo.to("cuda", dtype=torch.float16).eval()
+    # generate() acaba reempaquetando los segmentos en tokens con marcas relativas a ventanas de
+    # 30 s; se omite ese último paso para quedarse con los segmentos y sus tiempos absolutos.
+    modelo._fix_timestamps_from_segmentation = lambda salida: salida
+    return modelo, fe, tok
 
-    with tempfile.TemporaryDirectory(prefix="dicow-") as tmp:
-        audio = leer_audio(args.audio, tmp)
+
+def transcribir(modelo, fe, tok, wav, segmentos):
+    import soundfile as sf
+    import torch
+
+    hablantes = sorted({s["speaker"] for s in segmentos})
+    audio, _ = sf.read(wav, dtype="float32")
     feats = fe(
         audio,
         sampling_rate=16000,
@@ -115,20 +104,13 @@ def main():
     )
     x = feats["input_features"]  # [1, mel, T]
     n = len(hablantes)
-    stno = mascaras_stno(segmentos, hablantes, x.shape[-1] // 2)
     entrada = {
         "input_features": x.repeat(n, 1, 1).to("cuda", torch.float16),
         "attention_mask": torch.ones(n, x.shape[-1], dtype=torch.bool, device="cuda"),
-        "stno_mask": stno.to("cuda", torch.float16),
+        "stno_mask": mascaras_stno(segmentos, hablantes, x.shape[-1] // 2).to(
+            "cuda", torch.float16
+        ),
     }
-    print(
-        f"[dicow] {n} hablantes, {len(audio) / 16000 / 60:.0f} min, carga {time.time() - t0:.0f} s"
-    )
-
-    # generate() acaba reempaquetando los segmentos en tokens con marcas relativas a ventanas de
-    # 30 s; se omite ese último paso para quedarse con los segmentos y sus tiempos absolutos.
-    modelo._fix_timestamps_from_segmentation = lambda salida: salida
-    t0 = time.time()
     with torch.inference_mode():
         salida = modelo.generate(
             **entrada,
@@ -150,25 +132,26 @@ def main():
                         "text": texto,
                     }
                 )
-    turnos.sort(key=lambda t: t["start"])
-    print(f"[dicow] {len(turnos)} segmentos, {time.time() - t0:.0f} s")
+    del entrada, salida
+    torch.cuda.empty_cache()
+    return sorted(turnos, key=lambda t: t["start"])
 
-    nombre = args.diarizacion.stem
-    args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / f"{nombre}.dicow.json").write_text(
-        json.dumps({"turns": turnos}, ensure_ascii=False, indent=1)
-    )
-    numeros = {}
-    lineas = [f"# {nombre} (DiCoW)", ""]
-    for t in turnos:
-        k = numeros.setdefault(t["speaker"], len(numeros) + 1)
-        s = int(t["start"])
-        lineas += [
-            f"**Hablante {k}** [{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}]: {t['text']}",
-            "",
-        ]
-    (args.out / f"{nombre}.dicow.md").write_text("\n".join(lineas))
-    print(f"[ok] {args.out / f'{nombre}.dicow.md'}")
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("manifiesto", type=Path)
+    args = ap.parse_args()
+    configurar_caches()
+    items = json.loads(args.manifiesto.read_text())["items"]
+
+    t0 = time.time()
+    modelo, fe, tok = cargar()
+    print(f"[dicow] modelo cargado, {time.time() - t0:.0f} s")
+    for it in items:
+        t0 = time.time()
+        turnos = transcribir(modelo, fe, tok, it["wav"], it["segments"])
+        Path(it["salida"]).write_text(json.dumps({"turns": turnos}, ensure_ascii=False))
+        print(f"[dicow] {Path(it['wav']).stem}: {len(turnos)} segmentos, {time.time() - t0:.0f} s")
 
 
 if __name__ == "__main__":

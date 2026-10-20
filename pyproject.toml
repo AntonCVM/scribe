@@ -15,6 +15,7 @@ dependencies = [
 [project.scripts]
 transcribir = "transcribir_reuniones.cli:main"
 transcribir-corregir = "transcribir_reuniones.cli:main_corregir"
+transcribir-nombrar = "transcribir_reuniones.cli:main_nombrar"
 
 [dependency-groups]
 dev = ["ruff"]

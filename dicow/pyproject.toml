@@ -1,7 +1,7 @@
 [project]
-name = "experimento-dicow"
+name = "transcribir-dicow"
 version = "0.1.0"
-description = "Experimento: DiCoW (Whisper condicionado por diarización) sobre la diarización de Nemotron"
+description = "Etapa ASR con DiCoW (Whisper condicionado por diarización), en su propio entorno"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   # El código remoto de DiCoW_v3_MLC (trust_remote_code) se escribió para transformers 4.42;

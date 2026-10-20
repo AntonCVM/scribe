@@ -1,8 +1,11 @@
 """Transcribe reuniones en español distinguiendo hablantes, 100 % en local.
 
 - Quién habla: nvidia/Nemotron-3-Diarization (hasta 8 hablantes).
-- Qué se dice: nvidia/canary-1b-v2 (ASR en español con marcas de tiempo por palabra).
-Cada palabra se asigna al hablante cuyo segmento la solapa más.
+- Qué se dice, dos opciones:
+  - DiCoW (por defecto): Whisper condicionado por la diarización, una pasada por hablante;
+    recupera lo que se dice aunque se pisen. Corre en su propio entorno (`dicow/`).
+  - Canary-1B-v2: ASR con tiempos por palabra; cada palabra se asigna al hablante que domina.
+    Más legible en grabaciones limpias, pero en los solapes solo oye la voz dominante.
 """
 
 import argparse
@@ -313,39 +316,168 @@ def hhmmss(segundos):
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
-def a_markdown(nombre, turnos):
-    numeros = {}  # speaker_0 → Hablante 1, en orden de aparición
+def etiquetas(turnos, nombres=None):
+    """speaker_x → "Hablante N" por orden de aparición, o el nombre si se conoce (huellas de voz)."""
+    nombres = nombres or {}
+    numeros = {}
+    for t in turnos:
+        numeros.setdefault(t["speaker"], len(numeros) + 1)
+    return {h: nombres.get(h) or f"Hablante {n}" for h, n in numeros.items()}
+
+
+def a_markdown(nombre, turnos, nombres=None):
+    et = etiquetas(turnos, nombres)
     lineas = [f"# {nombre}", ""]
     for t in turnos:
-        n = numeros.setdefault(t["speaker"], len(numeros) + 1)
-        lineas += [f"**Hablante {n}** [{hhmmss(t['start'])}]: {t['text']}", ""]
+        lineas += [f"**{et[t['speaker']]}** [{hhmmss(t['start'])}]: {t['text']}", ""]
     return "\n".join(lineas)
 
 
-def corregir_jsons(jsons, modelo=None, semilla=None, archivo_glosario=None):
-    """Paso LLM sobre transcripciones ya guardadas.
+def escribir_markdowns(j, d):
+    """Regenera los .md de una transcripción a partir de su JSON (p. ej. tras poner nombres)."""
+    nombres = d.get("names")
+    j.with_suffix(".md").write_text(a_markdown(j.stem, d["turns"], nombres))
+    if "turns_corregidos" in d:
+        j.with_name(f"{j.stem}.corregido.md").write_text(
+            a_markdown(j.stem, d["turns_corregidos"], nombres)
+        )
 
-    Escribe `<nombre>.corregido.md` y el glosario común del lote en `glosario.txt`.
-    """
-    from transcribir_reuniones.correccion import corregir
+
+RAIZ = Path(__file__).resolve().parents[2]  # raíz del repo (aquí está dicow/)
+
+
+def recortar_repeticiones(palabras, maximo=3, n_max=6):
+    """Recorta bucles del decodificador: una palabra o frase repetida más de `maximo` veces
+    seguidas ("yo lo sé yo lo sé yo lo sé yo lo sé…", "rey de un rey de un rey de…")."""
+    norm = [p.lower().strip(",.;:¿?¡!…") for p in palabras]
+    salida, i = [], 0
+    while i < len(palabras):
+        for n in range(1, n_max + 1):
+            reps = 1
+            while norm[i + reps * n : i + (reps + 1) * n] == norm[i : i + n]:
+                reps += 1
+            if reps > maximo:
+                salida += palabras[i : i + n * maximo]
+                i += n * reps
+                break
+        else:
+            salida.append(palabras[i])
+            i += 1
+    return salida
+
+
+def transcribir_dicow(wavs, diar, tmp):
+    """Lanza la etapa DiCoW (entorno propio) para todo el lote y devuelve {wav: turnos}."""
+    items = [
+        {"wav": str(w), "segments": diar[w], "salida": str(Path(tmp) / f"{w.stem}.dicow.json")}
+        for w in wavs
+    ]
+    manifiesto = Path(tmp) / "manifiesto-dicow.json"
+    manifiesto.write_text(json.dumps({"items": items}, ensure_ascii=False))
+    subprocess.run(
+        ["uv", "run", "--frozen", "--project", str(RAIZ / "dicow"),
+         "python", str(RAIZ / "dicow" / "dicow_lote.py"), str(manifiesto)],
+        check=True,
+    )  # fmt: skip
+    resultado = {}
+    for w, it in zip(wavs, items, strict=True):
+        turnos = []
+        for t in json.loads(Path(it["salida"]).read_text())["turns"]:
+            t["text"] = " ".join(recortar_repeticiones(t["text"].split()))
+            # segmentos seguidos del mismo hablante (sin nadie en medio) en un solo turno
+            if (
+                turnos
+                and turnos[-1]["speaker"] == t["speaker"]
+                and t["start"] - turnos[-1]["end"] < 1.5
+            ):
+                turnos[-1]["text"] += " " + t["text"]
+                turnos[-1]["end"] = max(turnos[-1]["end"], t["end"])
+            else:
+                turnos.append(t)
+        resultado[w] = turnos
+    return resultado
+
+
+def identificar_voces(wavs, diar):
+    """Si hay huellas de voz guardadas, pone nombre a los hablantes que se parezcan."""
+    from transcribir_reuniones import voces
+
+    biblioteca = voces.cargar_biblioteca()
+    if not biblioteca:
+        return {}, {}
+    import soundfile as sf
+
+    modelo = voces.cargar_modelo()
+    nombres, puntos = {}, {}
+    for w in wavs:
+        audio, sr = sf.read(str(w), dtype="float32")
+        nombres[w], puntos[w] = voces.identificar(
+            voces.huellas(modelo, audio, sr, diar[w]), biblioteca
+        )
+        print(f"[voces] {w.stem}: {nombres[w] or 'nadie reconocido'}")
+    del modelo
+    vaciar_gpu()
+    return nombres, puntos
+
+
+def renombrar_acta(j, d, antes):
+    """Sustituye en el acta las etiquetas antiguas ("Hablante 2") por los nombres nuevos."""
+    import re
+
+    acta = j.with_name(f"{j.stem}.acta.md")
+    if not acta.exists():
+        return
+    texto = acta.read_text()
+    despues = etiquetas(d.get("turns_corregidos") or d["turns"], d.get("names"))
+    for h, viejo in antes.items():
+        if despues.get(h, viejo) != viejo:
+            texto = re.sub(rf"\b{re.escape(viejo)}\b", despues[h], texto)
+    acta.write_text(texto)
+
+
+def etapa_llm(jsons, modelo=None, semilla=None, archivo_glosario=None, corregir_=True, acta=False):
+    """Etapa LLM sobre transcripciones guardadas, con una sola carga del modelo para el lote:
+    glosario común → corrección (`<nombre>.corregido.md`) → acta (`<nombre>.acta.md`)."""
+    from transcribir_reuniones import correccion
 
     semilla = [s.strip() for s in (semilla or "").split(",") if s.strip()]
     if archivo_glosario:  # glosario revisado: se usa tal cual, sin extracción automática
         semilla += [s.strip() for s in archivo_glosario.read_text().splitlines() if s.strip()]
     datos = {j: json.loads(j.read_text()) for j in jsons}
-    corregidos, glosario = corregir(
-        {j.stem: d["turns"] for j, d in datos.items()}, modelo, semilla, auto=not archivo_glosario
-    )
-    for j, d in datos.items():
-        d["turns_corregidos"] = corregidos[j.stem]
-        d["glosario"] = glosario
-        j.write_text(json.dumps(d, ensure_ascii=False, indent=1))
-        md = j.with_name(f"{j.stem}.corregido.md")
-        md.write_text(a_markdown(j.stem, corregidos[j.stem]))
-        print(f"[ok] {md}")
-    g = jsons[0].with_name("glosario.txt")
-    g.write_text("\n".join(glosario) + "\n")
-    print(f"[ok] {g}")
+    glosario = semilla
+    try:
+        if corregir_:
+            corregidos, glosario = correccion.corregir(
+                {j.stem: d["turns"] for j, d in datos.items()},
+                modelo,
+                semilla,
+                auto=not archivo_glosario,
+            )
+            for j, d in datos.items():
+                d["turns_corregidos"] = corregidos[j.stem]
+                d["glosario"] = glosario
+                j.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+                escribir_markdowns(j, d)
+                print(f"[ok] {j.with_name(f'{j.stem}.corregido.md')}")
+            g = jsons[0].with_name("glosario.txt")
+            g.write_text("\n".join(glosario) + "\n")
+            print(f"[ok] {g}")
+        if acta:
+            lineas = {}
+            for j, d in datos.items():
+                turnos = d.get("turns_corregidos") or d["turns"]
+                et = etiquetas(turnos, d.get("names"))
+                lineas[j.stem] = [
+                    f"[{hhmmss(t['start'])}] {et[t['speaker']]}: {t['text']}" for t in turnos
+                ]
+            actas = correccion.generar_actas(lineas, modelo, glosario)
+            for j in datos:
+                if j.stem in actas:
+                    md = j.with_name(f"{j.stem}.acta.md")
+                    md.write_text(f"# Acta: {j.stem}\n\n{actas[j.stem]}\n")
+                    print(f"[ok] {md}")
+    finally:
+        correccion.descargar(modelo)
 
 
 def opciones_llm(ap):
@@ -366,7 +498,16 @@ def main():
     ap.add_argument("audios", type=Path, nargs="+", help="audios de entrada (m4a, mp3, wav…)")
     ap.add_argument("--out", type=Path, default=Path("salida"), help="carpeta de salida")
     ap.add_argument(
+        "--asr",
+        choices=["dicow", "canary"],
+        default="dicow",
+        help="dicow: mejor con solapes (por defecto); canary: más legible en audio limpio",
+    )
+    ap.add_argument(
         "--corregir", action="store_true", help="al final, corregir con un LLM local (Ollama)"
+    )
+    ap.add_argument(
+        "--acta", action="store_true", help="al final, redactar el acta de cada reunión (LLM local)"
     )
     opciones_llm(ap)
     args = ap.parse_args()
@@ -383,26 +524,103 @@ def main():
     with tempfile.TemporaryDirectory(prefix="transcribir-") as tmp:
         wavs = {a_wav(a.resolve(), tmp): a for a in args.audios}
         diar = diarizar(list(wavs))
-        asr = transcribir(list(wavs), diar)
+        nombres, puntos = identificar_voces(list(wavs), diar)
+        if args.asr == "dicow":
+            turnos_de_wav = transcribir_dicow(list(wavs), diar, tmp)
+            palabras = {}
+        else:
+            palabras = transcribir(list(wavs), diar)
+            turnos_de_wav = {w: turnos_de(palabras[w], diar[w]) for w in wavs}
         for wav, original in wavs.items():
             base = args.out / original.stem
-            turnos = turnos_de(asr[wav], diar[wav])
-            datos = {"segments": diar[wav], "words": asr[wav], "turns": turnos}
+            turnos = turnos_de_wav[wav]
+            datos = {
+                "audio": str(original.resolve()),
+                "asr": args.asr,
+                "segments": diar[wav],
+                "names": nombres.get(wav, {}),
+                "voice_scores": puntos.get(wav, {}),
+                "words": palabras.get(wav, []),
+                "turns": turnos,
+            }
             j = base.with_suffix(".json")
             j.write_text(json.dumps(datos, ensure_ascii=False, indent=1))
-            base.with_suffix(".md").write_text(a_markdown(original.stem, turnos))
+            escribir_markdowns(j, datos)
             jsons.append(j)
             print(f"[ok] {base.with_suffix('.md')}")
-    if args.corregir:
-        corregir_jsons(jsons, args.llm, args.glosario, args.glosario_archivo)
+    if args.corregir or args.acta:
+        etapa_llm(jsons, args.llm, args.glosario, args.glosario_archivo, args.corregir, args.acta)
 
 
 def main_corregir():
-    ap = argparse.ArgumentParser(description="Corrige con un LLM local transcripciones ya hechas")
+    ap = argparse.ArgumentParser(
+        description="Etapa LLM sobre transcripciones ya hechas: corrección y/o acta"
+    )
     ap.add_argument("jsons", type=Path, nargs="+", help="salida/<nombre>.json de transcribir")
+    ap.add_argument("--acta", action="store_true", help="redactar también el acta")
+    ap.add_argument(
+        "--solo-acta", action="store_true", help="solo el acta (usa la corrección previa si hay)"
+    )
     opciones_llm(ap)
     args = ap.parse_args()
-    corregir_jsons(args.jsons, args.llm, args.glosario, args.glosario_archivo)
+    etapa_llm(
+        args.jsons,
+        args.llm,
+        args.glosario,
+        args.glosario_archivo,
+        corregir_=not args.solo_acta,
+        acta=args.acta or args.solo_acta,
+    )
+
+
+def main_nombrar():
+    ap = argparse.ArgumentParser(
+        description="Pone nombre a hablantes y guarda su huella de voz (con su consentimiento)"
+    )
+    ap.add_argument("json", type=Path, help="salida/<nombre>.json de transcribir")
+    ap.add_argument("asignaciones", nargs="+", help='speaker_1=Ángel "speaker_3=Ana López"')
+    ap.add_argument("--audio", type=Path, help="audio original, si el JSON no lo recuerda")
+    ap.add_argument(
+        "--sin-guardar",
+        action="store_true",
+        help="solo renombrar esta reunión, sin guardar huellas en la biblioteca",
+    )
+    args = ap.parse_args()
+    from transcribir_reuniones import voces
+
+    d = json.loads(args.json.read_text())
+    asignaciones = dict(a.split("=", 1) for a in args.asignaciones)
+    desconocidos = set(asignaciones) - {s["speaker"] for s in d["segments"]}
+    if desconocidos:
+        raise SystemExit(f"No están en la diarización: {', '.join(sorted(desconocidos))}")
+    antes = etiquetas(d.get("turns_corregidos") or d["turns"], d.get("names"))
+    d["names"] = {**d.get("names", {}), **asignaciones}
+
+    if not args.sin_guardar:
+        configurar_caches()
+        comprobar_gpu(minimo_gb=2)
+        import soundfile as sf
+
+        audio_original = args.audio or Path(d.get("audio", ""))
+        if not audio_original.is_file():
+            raise SystemExit("No encuentro el audio original: pásalo con --audio.")
+        with tempfile.TemporaryDirectory(prefix="nombrar-") as tmp:
+            audio, sr = sf.read(str(a_wav(audio_original, tmp)), dtype="float32")
+        modelo = voces.cargar_modelo()
+        nuevas = voces.huellas(modelo, audio, sr, d["segments"], list(asignaciones))
+        biblioteca = voces.cargar_biblioteca()
+        for h, nombre in asignaciones.items():
+            if h in nuevas:
+                voces.anadir(biblioteca, nombre, nuevas[h], args.json.stem)
+                print(f"[voces] huella de {nombre} guardada ({h})")
+            else:
+                print(f"[voces] {h} no tiene tramos sin solape: {nombre} no se guarda")
+        voces.guardar_biblioteca(biblioteca)
+
+    args.json.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+    escribir_markdowns(args.json, d)
+    renombrar_acta(args.json, d, antes)
+    print(f"[ok] nombres aplicados en {args.json.stem}")
 
 
 if __name__ == "__main__":
