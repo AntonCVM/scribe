@@ -17,3 +17,12 @@ salida/
 *.ogg
 *.opus
 *.flac
+*.aac
+*.wma
+*.mp4
+*.mkv
+*.webm
+*.mov
+
+# Huellas de voz: datos biométricos (art. 9 RGPD), nunca al repo
+voces/
