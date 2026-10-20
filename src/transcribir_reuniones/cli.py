@@ -6,6 +6,7 @@ Cada palabra se asigna al hablante cuyo segmento la solapa más.
 """
 
 import argparse
+import functools
 import gc
 import itertools
 import json
@@ -17,6 +18,8 @@ from pathlib import Path
 
 DIAR_MODEL = "nvidia/Nemotron-3-Diarization"
 ASR_MODEL = "nvidia/canary-1b-v2"
+
+print = functools.partial(print, flush=True)  # progreso visible en logs
 
 
 def configurar_caches():
@@ -319,23 +322,43 @@ def a_markdown(nombre, turnos):
     return "\n".join(lineas)
 
 
-def corregir_jsons(jsons, modelo=None, glosario=None):
-    """Paso LLM sobre transcripciones ya guardadas: escribe `<nombre>.corregido.md`."""
+def corregir_jsons(jsons, modelo=None, semilla=None, archivo_glosario=None):
+    """Paso LLM sobre transcripciones ya guardadas.
+
+    Escribe `<nombre>.corregido.md` y el glosario común del lote en `glosario.txt`.
+    """
     from transcribir_reuniones.correccion import corregir
 
+    semilla = [s.strip() for s in (semilla or "").split(",") if s.strip()]
+    if archivo_glosario:  # glosario revisado: se usa tal cual, sin extracción automática
+        semilla += [s.strip() for s in archivo_glosario.read_text().splitlines() if s.strip()]
     datos = {j: json.loads(j.read_text()) for j in jsons}
-    corregidos = corregir({j.stem: d["turns"] for j, d in datos.items()}, modelo, glosario)
+    corregidos, glosario = corregir(
+        {j.stem: d["turns"] for j, d in datos.items()}, modelo, semilla, auto=not archivo_glosario
+    )
     for j, d in datos.items():
         d["turns_corregidos"] = corregidos[j.stem]
+        d["glosario"] = glosario
         j.write_text(json.dumps(d, ensure_ascii=False, indent=1))
         md = j.with_name(f"{j.stem}.corregido.md")
         md.write_text(a_markdown(j.stem, corregidos[j.stem]))
         print(f"[ok] {md}")
+    g = jsons[0].with_name("glosario.txt")
+    g.write_text("\n".join(glosario) + "\n")
+    print(f"[ok] {g}")
 
 
 def opciones_llm(ap):
     ap.add_argument("--llm", help="modelo de Ollama para la corrección (por defecto qwen3.8 q6)")
-    ap.add_argument("--glosario", help="términos y nombres propios, separados por comas")
+    ap.add_argument(
+        "--glosario",
+        help="semilla del glosario: nombres y términos separados por comas (el LLM añade más)",
+    )
+    ap.add_argument(
+        "--glosario-archivo",
+        type=Path,
+        help="glosario revisado, un término por línea: se usa solo ese, sin extracción automática",
+    )
 
 
 def main():
@@ -371,7 +394,7 @@ def main():
             jsons.append(j)
             print(f"[ok] {base.with_suffix('.md')}")
     if args.corregir:
-        corregir_jsons(jsons, args.llm, args.glosario)
+        corregir_jsons(jsons, args.llm, args.glosario, args.glosario_archivo)
 
 
 def main_corregir():
@@ -379,7 +402,7 @@ def main_corregir():
     ap.add_argument("jsons", type=Path, nargs="+", help="salida/<nombre>.json de transcribir")
     opciones_llm(ap)
     args = ap.parse_args()
-    corregir_jsons(args.jsons, args.llm, args.glosario)
+    corregir_jsons(args.jsons, args.llm, args.glosario, args.glosario_archivo)
 
 
 if __name__ == "__main__":

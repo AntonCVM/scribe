@@ -1,11 +1,13 @@
 """Corrección conservadora de la transcripción con un LLM local (Ollama).
 
 Solo arregla errores de reconocimiento evidentes y la puntuación; nunca cambia hablantes,
-tiempos ni el número de turnos. Cada línea corregida se compara con la original y, si cambia
-demasiado, se conserva la original: mejor un error de ASR que una frase inventada.
+tiempos ni el número de turnos. Cada cambio se filtra palabra a palabra (`aplicar_con_filtro`):
+si no parece una corrección de reconocimiento, se conserva el original: mejor un error de ASR
+que una frase inventada.
 """
 
 import difflib
+import functools
 import json
 import os
 import re
@@ -37,6 +39,47 @@ Cada elemento de la respuesta es solo el texto del turno, sin el número ni el h
 Si dudas, deja la palabra como está.
 """
 
+print = functools.partial(print, flush=True)  # progreso visible en logs
+
+
+def _norm(palabra):
+    return palabra.lower().strip(",.;:¿?¡!…«»\"'()")
+
+
+def aplicar_con_filtro(original, corregido, similitud=0.5, max_insercion=1):
+    """Aplica solo los cambios del LLM que parecen correcciones de reconocimiento.
+
+    - Puntuación, tildes y mayúsculas: siempre (la palabra normalizada no cambia).
+    - Sustituciones: solo si se parecen en letras (≥`similitud`); "Forbes" → "Forms" sí,
+      "borneo" → "Registro Mercantil" no.
+    - Insertar o borrar: como mucho `max_insercion` palabras seguidas.
+    Devuelve (texto, cambios aceptados, cambios rechazados).
+    """
+    wa, wb = original.split(), corregido.split()
+    sm = difflib.SequenceMatcher(None, [_norm(w) for w in wa], [_norm(w) for w in wb])
+    salida, aceptados, rechazados = [], 0, 0
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        a, b = wa[i1:i2], wb[j1:j2]
+        if op == "equal":
+            salida += b  # conserva la puntuación/mayúsculas corregidas
+            continue
+        if op == "replace":
+            ok = (
+                difflib.SequenceMatcher(
+                    None, " ".join(map(_norm, a)), " ".join(map(_norm, b))
+                ).ratio()
+                >= similitud
+            )
+        else:  # insert / delete
+            ok = max(len(a), len(b)) <= max_insercion
+        if ok:
+            salida += b
+            aceptados += 1
+        else:
+            salida += a
+            rechazados += 1
+    return " ".join(salida), aceptados, rechazados
+
 
 def _peticion(url, datos, timeout=600):
     req = urllib.request.Request(
@@ -59,14 +102,102 @@ def _bloques(turnos, max_palabras=600):
         yield bloque
 
 
-def corregir(turnos_por_archivo, modelo=None, glosario=None, umbral=0.6):
-    """Devuelve {archivo: turnos corregidos}. Una sola carga del LLM para todos los archivos."""
+EXTRAER = """\
+Lees un fragmento de la transcripción automática de una reunión en español de España.
+Lista los nombres propios (personas, organizaciones, lugares, productos, herramientas), las
+siglas y los términos técnicos o del sector que aparecen. Si uno está claramente mal reconocido
+(suena parecido a un nombre o término real que encaja en el contexto), escribe la forma correcta.
+No incluyas palabras comunes ni frases. Cada elemento es un término, sin explicaciones.
+"""
+
+CONSOLIDAR = """\
+Recibes términos extraídos de varias transcripciones de reuniones relacionadas. Devuelve el
+glosario final: une duplicados y variantes del mismo término en su forma correcta. Descarta
+palabras comunes, fragmentos sin sentido y siglas o nombres que no reconozcas como reales: muchos
+candidatos son errores de reconocimiento y un término falso en el glosario provoca correcciones
+falsas. Ante la duda, fuera. Cada elemento es un término, sin explicaciones ni siglas expandidas.
+"""
+
+
+def _lista(campo, minimo=0, maximo=None):
+    lista = {"type": "array", "items": {"type": "string"}, "minItems": minimo}
+    if maximo is not None:
+        lista["maxItems"] = maximo
+    return {"type": "object", "properties": {campo: lista}, "required": [campo]}
+
+
+def _chat(host, modelo, sistema, usuario, esquema, campo):
+    r = _peticion(
+        f"{host}/api/chat",
+        {
+            "model": modelo,
+            "messages": [
+                {"role": "system", "content": sistema},
+                {"role": "user", "content": usuario},
+            ],
+            "format": esquema,
+            "think": False,
+            "stream": False,
+            "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 4096},
+        },
+    )
+    return json.loads(r["message"]["content"])[campo]
+
+
+def extraer_glosario(host, modelo, turnos_por_archivo, semilla=(), max_palabras=2500):
+    """Glosario común del lote: términos por fragmento y una consolidación final."""
+    t0 = time.time()
+    candidatos = list(semilla)
+    for turnos in turnos_por_archivo.values():
+        texto = " ".join(t["text"] for t in turnos).split()
+        for i in range(0, len(texto), max_palabras):
+            fragmento = " ".join(texto[i : i + max_palabras])
+            try:
+                candidatos += _chat(
+                    host, modelo, EXTRAER, fragmento, _lista("terminos"), "terminos"
+                )
+            except (OSError, KeyError, ValueError) as e:
+                print(f"[llm] glosario: fragmento sin extraer ({e})")
+    unicos = list(dict.fromkeys(c.strip() for c in candidatos if c.strip()))
+    try:
+        glosario = _chat(
+            host,
+            modelo,
+            CONSOLIDAR,
+            "\n".join(unicos),
+            _lista("glosario", maximo=80),
+            "glosario",
+        )
+    except (OSError, KeyError, ValueError) as e:
+        print(f"[llm] glosario: sin consolidar ({e})")
+        glosario = unicos
+    # la semilla del usuario manda: siempre dentro y con su grafía
+    glosario = list(dict.fromkeys([*semilla, *(g.strip() for g in glosario if g.strip())]))
+    print(
+        f"[llm] glosario: {len(unicos)} candidatos → {len(glosario)} términos, {time.time() - t0:.0f} s"
+    )
+    return glosario
+
+
+def corregir(turnos_por_archivo, modelo=None, semilla=(), auto=True):
+    """Glosario común + corrección de todo el lote con una sola carga del LLM.
+
+    Con `auto=False` el glosario es exactamente `semilla` (p. ej. uno ya revisado a mano).
+
+    Devuelve ({archivo: turnos corregidos}, glosario).
+    """
     host = os.environ.get("OLLAMA_HOST") or "http://localhost:11434"
     if not host.startswith("http"):
         host = f"http://{host}"
     modelo = modelo or LLM_POR_DEFECTO
+    if auto:
+        glosario = extraer_glosario(host, modelo, turnos_por_archivo, semilla)
+    else:
+        glosario = list(semilla)
     sistema = INSTRUCCIONES + (
-        f"\nTérminos y nombres propios que aparecen en la reunión: {glosario}\n" if glosario else ""
+        f"\nTérminos y nombres propios de estas reuniones: {', '.join(glosario)}\n"
+        if glosario
+        else ""
     )
     resultado = {}
     for archivo, turnos in turnos_por_archivo.items():
@@ -76,58 +207,39 @@ def corregir(turnos_por_archivo, modelo=None, glosario=None, umbral=0.6):
         for idx in _bloques(turnos):
             entrada = "\n".join(f"{k + 1}. [{turnos[i]['speaker']}] {turnos[i]['text']}"
                                 for k, i in enumerate(idx))  # fmt: skip
-            esquema = {
-                "type": "object",
-                "properties": {
-                    "turnos": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "minItems": len(idx),
-                        "maxItems": len(idx),
-                    }
-                },
-                "required": ["turnos"],
-            }
-            try:
-                r = _peticion(
-                    f"{host}/api/chat",
-                    {
-                        "model": modelo,
-                        "messages": [
-                            {"role": "system", "content": sistema},
-                            {"role": "user", "content": entrada},
-                        ],
-                        "format": esquema,
-                        "think": False,
-                        "stream": False,
-                        "options": {"temperature": 0},
-                    },
-                )
-                salida = json.loads(r["message"]["content"])["turnos"]
-            except (OSError, KeyError, ValueError) as e:
-                print(f"[llm] {archivo}: bloque sin corregir ({e})")
+            salida = None
+            for intento in (1, 2):  # a veces el JSON sale cortado: un reintento
+                try:
+                    salida = _chat(
+                        host,
+                        modelo,
+                        sistema,
+                        entrada,
+                        _lista("turnos", len(idx), len(idx)),
+                        "turnos",
+                    )
+                    break
+                except (OSError, KeyError, ValueError) as e:
+                    print(f"[llm] {archivo}: bloque fallido, intento {intento} ({e})")
+            if salida is None:
                 bloques_fallidos += 1
                 continue
             if len(salida) != len(idx):
                 bloques_fallidos += 1
                 continue
             for i, nuevo in zip(idx, salida, strict=True):
-                nuevo = PREFIJO.sub("", nuevo).strip()
                 original = turnos[i]["text"]
-                if nuevo == original:
-                    continue
-                if difflib.SequenceMatcher(None, original.lower(), nuevo.lower()).ratio() < umbral:
-                    rechazadas += 1  # cambia demasiado: posible invención
-                    continue
-                corregidos[i]["text"] = nuevo
-                cambiadas += 1
+                texto, ok, no = aplicar_con_filtro(original, PREFIJO.sub("", nuevo).strip())
+                cambiadas += ok
+                rechazadas += no
+                corregidos[i]["text"] = texto
         resultado[archivo] = corregidos
         print(
-            f"[llm] {archivo}: {cambiadas} turnos corregidos, {rechazadas} cambios rechazados, "
+            f"[llm] {archivo}: {cambiadas} cambios aceptados, {rechazadas} rechazados, "
             f"{bloques_fallidos} bloques fallidos, {time.time() - t0:.0f} s"
         )
     try:  # descargar el modelo: deja la VRAM libre al terminar
         _peticion(f"{host}/api/generate", {"model": modelo, "keep_alive": 0}, timeout=60)
     except OSError:
         pass
-    return resultado
+    return resultado, glosario

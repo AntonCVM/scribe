@@ -23,6 +23,11 @@ LLM local vía [Ollama](https://ollama.com) (por defecto `qwen3.8:27b-q6-mtp`, c
 `OLLAMA_HOST` si no está en `localhost:11434`) → `salida/reunion1.corregido.md`. Para corregir
 transcripciones ya hechas: `uv run transcribir-corregir salida/reunion1.json`.
 
+El LLM genera un glosario común del lote en `salida/glosario.txt`. Revísalo y reutilízalo con
+`--glosario-archivo salida/glosario.txt` (usa solo ese, sin extracción automática).
+
+Varias grabaciones en un mismo comando se procesan por etapas (cada modelo se carga una vez).
+
 Hacen falta ~12 GB de VRAM libres; si Ollama tiene un modelo fijado en memoria, libéralo antes.
 
 Resultado: `salida/reunion1.md` con líneas `**Hablante N** [hh:mm:ss]: texto`, y un `.json`
