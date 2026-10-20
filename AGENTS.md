@@ -1,80 +1,97 @@
 # transcribir-reuniones
 
-Transcribe grabaciones de reuniones en español distinguiendo quién habla, **todo en local**:
-el audio son conversaciones con clientes y no sale de la máquina.
+Transcribe grabaciones de reuniones en español distinguiendo quién habla, saca actas y pone
+nombre a las voces conocidas, **todo en local**: el audio son conversaciones con clientes y no
+sale de la máquina.
 
 ## Cómo funciona
 
+Una etapa tras otra **para todos los audios del lote**: cada modelo se carga una sola vez por
+ejecución y se libera antes del siguiente.
+
 1. `ffmpeg` convierte cada audio a WAV mono 16 kHz en un directorio temporal (se borra al salir).
 2. **Diarización** (quién habla y cuándo): `nvidia/Nemotron-3-Diarization`, hasta 8 hablantes.
-3. La grabación se parte en **ventanas de ≤40 s cortando en silencios** (40 s es el máximo con el
-   que se entrenó Canary; con 60 s se saltaba trozos).
-4. **ASR** (qué se dice): `nvidia/canary-1b-v2` en fp32, `source_lang=target_lang="es"`, con
-   tiempos por palabra. A veces devuelve texto pero la alineación de tiempos vacía: se parte la
-   ventana por un silencio y se reintenta (último recurso: reparto uniforme, con `[aviso]`).
-5. **Hablante de cada palabra**: por frases (cortadas en puntuación final o pausas ≥0,5 s), la
-   frase entera es de quien tenga ≥70 % de su tiempo; si nadie domina, palabra a palabra. Islas
-   de ≤2 palabras entre el mismo hablante se absorben. Se recortan bucles ("no, no, no, …").
-6. Salida en `salida/<nombre>.md` (legible) y `.json` (segmentos, palabras y turnos).
-7. **Opcional, `--corregir`**: LLM local de Ollama (`qwen3.8:27b-q6-mtp`, sin thinking,
-   temperatura 0, `num_ctx` 16384 para que quepa entero en GPU) → `<nombre>.corregido.md`.
-   - **Glosario común del lote** (`salida/glosario.txt`): el LLM extrae términos por fragmentos
-     y los consolida; `--glosario "a, b"` añade semilla. Tiene ruido (palabras comunes, errores de
-     ASR tomados por siglas): para un cliente recurrente, revisarlo a mano y pasarlo con
-     `--glosario-archivo`, que usa solo ese.
-   - **Corrección** en bloques de ~600 palabras, JSON con esquema (mismo número de turnos), un
-     reintento si el JSON sale cortado. **Filtro por palabra** (`aplicar_con_filtro`): puntuación
-     y tildes siempre; sustituciones solo si se parecen en letras (≥0,5); insertar/borrar ≤1
-     palabra. Frena invenciones como "borneo" → "Registro Mercantil".
-   - Suelto, sin repetir el ASR: `transcribir-corregir salida/<nombre>.json …`.
+3. **Huellas de voz** (si `voces/biblioteca.json` tiene alguna): TitaNet-L compara cada hablante
+   con las voces guardadas y pone nombre si la similitud coseno es ≥0,6 (uno a uno). Ver
+   `voces.py`.
+4. **ASR**, dos opciones (`--asr`):
+   - **`dicow`** (por defecto): `BUT-FIT/DiCoW_v3_MLC`, Whisper large-v3-turbo condicionado por
+     máscaras de diarización (silencio / objetivo / otro / solape); transcribe la grabación entera
+     una vez por hablante, así que **recupera lo que se dice aunque se pisen**. Va en su propio
+     entorno (`dicow/`, transformers 4.42, que exige su código remoto) y el programa principal lo
+     lanza como subproceso con un manifiesto (`dicow/dicow_lote.py`). Salida sin puntuación ni
+     mayúsculas (la añade la corrección LLM). Se recortan bucles de palabra o frase
+     (`recortar_repeticiones`).
+   - **`canary`**: `nvidia/canary-1b-v2` en ventanas de ≤40 s cortadas en silencios, con tiempos por
+     palabra; el hablante se decide por frases (≥70 % del tiempo; si no, palabra a palabra; islas
+     de ≤2 palabras absorbidas). Más legible en audio limpio, pero en los solapes solo oye la voz
+     dominante. Si devuelve texto sin tiempos, se parte la ventana y se reintenta.
+5. Salida: `salida/<nombre>.md` y `.json` (audio, asr, segmentos, nombres, turnos…).
+6. **Etapa LLM** (`--corregir`, `--acta`), Ollama `qwen3.8:27b-q6-mtp`, sin thinking, `num_ctx`
+   16384 para que quepa entero en GPU; se descarga al final (`keep_alive: 0`):
+   - **Glosario común del lote** (`salida/glosario.txt`): extracción por fragmentos y
+     consolidación. Tiene ruido; lo mejor es revisarlo una vez por cliente y pasarlo con
+     `--glosario-archivo` (usa solo ese). `--glosario "a, b"` añade semilla.
+   - **Corrección** → `<nombre>.corregido.md`: bloques de ~600 palabras, JSON con esquema (mismo
+     número de turnos), un reintento. **Filtro por palabra** (`aplicar_con_filtro`): puntuación,
+     mayúsculas y tildes siempre; sustituciones solo si se parecen en letras (≥0,5);
+     insertar/borrar ≤1 palabra. Frena invenciones ("borneo" → "Registro Mercantil").
+   - **Acta** → `<nombre>.acta.md`: notas por fragmentos de ~3000 palabras y síntesis final con
+     secciones fijas (participantes, resumen, temas, decisiones, tareas con responsable/plazo/hora,
+     datos, cuestiones abiertas). Prohibido inventar.
 
-**Una etapa tras otra para todos los audios**: cada modelo se carga una sola vez por ejecución
-(diarización → ASR → LLM) y al terminar el LLM se descarga (`keep_alive: 0`).
+Comandos: `transcribir` (todo), `transcribir-corregir JSONs [--acta|--solo-acta]` (solo LLM),
+`transcribir-nombrar JSON speaker_1=Nombre …` (pone nombres y guarda huellas).
 
-Enfoques descartados (medidos en la grabación 43):
-- **Turno a turno** (transcribir cada segmento de la diarización): duplicaba frases cuando se
-  pisan y en trozos de <1 s inventaba texto ("Gracias." ×22, bucles).
-- **Archivo entero**: no cabe en VRAM (atención cuadrática) y tampoco con Ollama cargado.
+## Decisiones medidas (oct. 2026)
 
-Rendimiento medido (RTX 5090, oct. 2026): 34 min de audio en ~50 s (diarización 6 s, ASR 41 s);
-lote de 3 grabaciones (2 h 56 min): diarización 15 s, ASR 171 s, glosario 43 s, corrección ~7 min.
+- **DiCoW frente a Canary** (grabación 45, 7 de 40 min con solape): +50 % palabras, casi el
+  triple en tramos con solape, mejor atribución; ~1 % de palabras repetidas entre hablantes;
+  algo de basura y bucles cuando el solape es fuerte. En habla limpia, contenido equivalente;
+  Canary más legible (puntúa, números).
+- **Turno a turno** (transcribir cada segmento de la diarización con Canary): descartado;
+  duplicaba frases en solapes e inventaba texto en trozos de <1 s ("Gracias." ×22). Es casi el
+  baseline de MLC-SLM, que en español con diarización real da 75,6 % tcpWER (DiCoW: 16–18 %).
+- **Canary en ventanas de 60 s**: perdía ventanas enteras (texto sin tiempos); 40 s + reintento.
+- **Archivo entero con Canary**: no cabe en VRAM (atención cuadrática).
+- **DiariZen** (el diarizador de BUT para DiCoW): CC BY-NC, no vale con clientes; se usa
+  Nemotron (OpenMDW, uso comercial).
+- **Separación de fuentes** (PixIT/pyannote, GSS): GSS exige varios micrófonos; PixIT solo
+  entrenado en inglés (AMI). Productos comerciales (Plaud, Otter, Fireflies) no resuelven el
+  solape mejor: ganan con la captura (bots en videollamadas, 4 micrófonos con beamforming) y
+  con huellas de voz.
 
-Código: `src/transcribir_reuniones/cli.py`.
-
-## Por qué estos modelos (investigado oct. 2026)
-
-- Canary-1B-v2 es el ASR abierto con menos errores en español (FLEURS 2,9 % WER frente a 3,1 %
-  Whisper large-v3 y 3,45 % Parakeet TDT v3). En una 5090 todos tardan minutos, así que prima la
-  precisión.
-- Nemotron 3 Diarization obtuvo el mejor DER en conversación real en español (12,6 %, frente a
-  16,3 % Sortformer y 22,8 % pyannote Community-1) en el benchmark de soniqo.audio.
-- Multitalker Parakeet (ASR+diarización en un paso) solo funciona en inglés: descartado.
+Modelos: Canary-1B-v2 es el ASR abierto con menos WER en español (FLEURS 2,9 %); Nemotron 3
+Diarization tuvo el mejor DER en español real (12,6 % frente a 22,8 % pyannote) en soniqo.audio.
 
 ## Normas
 
-- **Nunca** subir audio ni transcripciones al repo (están en `.gitignore`) ni a servicios externos.
+- **Nunca** subir audio, transcripciones ni huellas de voz al repo (`.gitignore`) ni a servicios
+  externos.
 - No dejar copias de audio fuera de la carpeta de salida.
-- **Los agentes no leen el contenido de las transcripciones** (`salida/`): meterlo en el contexto
-  de un modelo en la nube rompe el "todo en local". Para verificar, solo estadísticas sin texto.
+- **Los agentes no leen el contenido de las transcripciones** (`salida/`) salvo permiso explícito
+  del usuario para unas grabaciones concretas: meterlo en el contexto de un modelo en la nube
+  rompe el "todo en local". Para verificar, estadísticas sin texto.
+- **Huellas de voz = dato biométrico (art. 9 RGPD)**: solo de personas que han dado su
+  consentimiento; la biblioteca solo crece con `transcribir-nombrar`.
 - Avisar al usuario antes de ejecutar pruebas o instalar dependencias pesadas.
-- Los modelos se descargan en `VOICE_MODELS_DIR` (por defecto `./models`); ver
-  `.env.local.example`. En la máquina del usuario es `~/models/voice`.
+- Modelos en `VOICE_MODELS_DIR` (por defecto `./models`; en la máquina del usuario,
+  `~/models/voice`); huellas en `VOICE_PRINTS_DIR` (por defecto `./voces`).
 
 ## Entorno
 
-- Toolchain (Python 3.12, uv, ffmpeg) por Nix en `flake.nix`; paquetes de Python por `uv.lock`.
-- Instalar: `uv sync --frozen`. Ejecutar: `uv run transcribir <audios…>`.
-- NeMo va fijado a un commit de GitHub (`NVIDIA-NeMo/Speech`): la 3.0.0 de PyPI no carga
-  Nemotron-3-Diarization (`self_attention_model='rope' is not supported`).
-- PyTorch cu132 (extra `cu13` de NeMo), válido para Blackwell (sm_120).
-- En NixOS las ruedas de PyPI necesitan `LD_LIBRARY_PATH` con libstdc++, zlib y
-  `/run/opengl-driver/lib`; lo pone el devShell.
-- `TRITON_LIBCUDA_PATH=/run/opengl-driver/lib` (en el devShell): sin ella Triton busca libcuda
-  con `/sbin/ldconfig`, que NixOS no tiene, y la diarización falla al compilar flex_attention.
-- `.env.local` lo carga direnv; con `nix develop -c …` no se lee, así que hay que exportar
-  `VOICE_MODELS_DIR` a mano o los modelos acaban en `./models`.
-- VRAM: hacen falta ~12 GB libres (el script lo comprueba al arrancar). Ollama suele tener fijado
-  un modelo de ~23 GB: liberarlo con `ollama-ctl pin off` antes de transcribir.
+- Toolchain (Python 3.12, uv, ffmpeg) por Nix en `flake.nix`; paquetes por `uv.lock` (principal)
+  y `dicow/uv.lock` (etapa DiCoW). Instalar: `uv sync --frozen` (DiCoW se sincroniza solo en la
+  primera ejecución). Ejecutar: `uv run transcribir <audios…>`.
+- NeMo fijado a un commit de GitHub (`NVIDIA-NeMo/Speech`): la 3.0.0 de PyPI no carga
+  Nemotron-3-Diarization. PyTorch 2.12 cu132 en ambos entornos (se comparte vía caché de uv).
+- El código remoto de DiCoW (`trust_remote_code`) está revisado (sin red, sistema ni ficheros) y
+  fijado al commit `99c64e8`; si se cambia de revisión, revisarlo otra vez.
+- En NixOS el devShell pone `LD_LIBRARY_PATH` (libstdc++, zlib, `/run/opengl-driver/lib`) y
+  `TRITON_LIBCUDA_PATH` (sin ella Triton busca `/sbin/ldconfig`, que NixOS no tiene).
+- `.env.local` lo carga direnv; con `nix develop -c …` hay que exportar las variables a mano.
+- VRAM: ~12 GB libres (se comprueba al arrancar). Si Ollama tiene un modelo fijado:
+  `ollama-ctl pin off`.
 
 ## Calidad
 
@@ -82,11 +99,6 @@ Código: `src/transcribir_reuniones/cli.py`.
 
 ## Pendiente
 
-- Grabaciones con más solape de voces: medir con las mismas métricas (huecos de voz sin texto,
-  duplicados, turnos de ≤2 palabras) y ajustar `pausa`/`dominio`/`isla` si hace falta.
-- Corrección LLM: conservadora a propósito; aún cuela alguna sustitución dudosa cuando el
-  glosario trae ruido (p. ej. "American Fil." → "Mercantil"). Mejor con glosario revisado.
-- lhotse crea `~/.lhotse/tools/` vacío al importarse (ruta fija en `lhotse/tools/env.py`, sin
-  variable para cambiarla). Inofensivo; se puede borrar tras usarlo.
-- Alternativa sin Python a evaluar: NeMo-Speech.cpp (`nemo-speech transcribe x.wav --diarize`),
-  si soporta Canary.
+- Aviso si Ollama no carga el LLM 100 % en GPU (consultar `/api/ps` tras cargar).
+- lhotse crea `~/.lhotse/tools/` vacío al importarse (ruta fija, sin variable). Inofensivo.
+- Si se graba con varios micrófonos, evaluar separación/beamforming antes del ASR.

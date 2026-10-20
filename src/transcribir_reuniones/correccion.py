@@ -237,28 +237,25 @@ def corregir(turnos_por_archivo, modelo=None, semilla=(), auto=True):
         t0 = time.time()
         corregidos = [dict(t) for t in turnos]
         cambiadas = rechazadas = bloques_fallidos = 0
-        for idx in _bloques(turnos):
+        pendientes = list(_bloques(turnos))
+        while pendientes:
+            idx = pendientes.pop(0)
             entrada = "\n".join(f"{k + 1}. [{turnos[i]['speaker']}] {turnos[i]['text']}"
                                 for k, i in enumerate(idx))  # fmt: skip
-            salida = None
-            for intento in (1, 2):  # a veces el JSON sale cortado: un reintento
-                try:
-                    salida = _chat(
-                        host,
-                        modelo,
-                        sistema,
-                        entrada,
-                        _lista("turnos", len(idx), len(idx)),
-                        "turnos",
-                    )
-                    break
-                except (OSError, KeyError, ValueError) as e:
-                    print(f"[llm] {archivo}: bloque fallido, intento {intento} ({e})")
-            if salida is None:
-                bloques_fallidos += 1
-                continue
-            if len(salida) != len(idx):
-                bloques_fallidos += 1
+            try:
+                salida = _chat(
+                    host, modelo, sistema, entrada, _lista("turnos", len(idx), len(idx)), "turnos"
+                )
+                if len(salida) != len(idx):
+                    raise ValueError("número de turnos distinto")
+            except (OSError, KeyError, ValueError) as e:
+                # con temperatura 0 repetir la misma petición da lo mismo: se parte el bloque
+                if len(idx) > 1:
+                    print(f"[llm] {archivo}: bloque de {len(idx)} turnos fallido ({e}), se parte")
+                    mitad = len(idx) // 2
+                    pendientes[:0] = [idx[:mitad], idx[mitad:]]
+                else:
+                    bloques_fallidos += 1
                 continue
             for i, nuevo in zip(idx, salida, strict=True):
                 original = turnos[i]["text"]

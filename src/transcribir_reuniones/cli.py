@@ -378,6 +378,7 @@ def transcribir_dicow(wavs, diar, tmp):
         ["uv", "run", "--frozen", "--project", str(RAIZ / "dicow"),
          "python", str(RAIZ / "dicow" / "dicow_lote.py"), str(manifiesto)],
         check=True,
+        env={k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"},  # usa dicow/.venv
     )  # fmt: skip
     resultado = {}
     for w, it in zip(wavs, items, strict=True):
