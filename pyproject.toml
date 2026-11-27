@@ -1,11 +1,11 @@
 [project]
-name = "transcribir-reuniones"
+name = "transcribe-service"
 version = "0.1.0"
-description = "Transcribe reuniones en español distinguiendo hablantes, 100 % en local"
+description = "Local transcription service: who said what, minutes and known voices, 100 % on this machine"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-  # NeMo desde GitHub: la 3.0.0 de PyPI no carga Nemotron-3-Diarization
-  # (le falta self_attention_model='rope').
+  # NeMo from GitHub: 3.0.0 on PyPI cannot load Nemotron-3-Diarization
+  # (it lacks self_attention_model='rope').
   "nemo-toolkit[asr,cu13]",
   "torch",
   "numpy",
@@ -13,9 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
-transcribir = "transcribir_reuniones.cli:main"
-transcribir-corregir = "transcribir_reuniones.cli:main_corregir"
-transcribir-nombrar = "transcribir_reuniones.cli:main_nombrar"
+transcribe = "transcribe_service.cli:main"
 
 [dependency-groups]
 dev = ["ruff"]
@@ -25,7 +23,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.uv]
-# Solo Linux con GPU NVIDIA: no tiene sentido resolver para otras plataformas.
+# Linux with an NVIDIA GPU only: resolving for other platforms makes no sense.
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 
 [tool.uv.sources]

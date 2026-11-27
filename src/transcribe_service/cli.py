@@ -1,0 +1,815 @@
+"""Client of the transcription service: decides where everything is kept.
+
+The service (`service.py`) computes and returns; here the caller's folder conventions are
+applied and the files are written:
+
+- `./output/` (or `--out`): `<name>.json`, `.md`, `.corrected.md`, `.minutes.md`.
+- `./voices/library.json` (or `--voices`): this project's voices.
+- `~/.local/share/transcribe/voices/`: voices shared between projects.
+- `./glossary.txt`, if present: this project's reviewed glossary.
+
+Standard library only: it starts instantly from any folder and without the models'
+environment. Progress goes to stderr; stdout carries only the result (paths, metadata with
+`--json`, or the text when nothing is saved).
+
+    transcribe run AUDIO…        transcribe (meetings, calls, voice notes)
+    transcribe correct JSON…     LLM stage on saved transcripts: correction and/or minutes
+    transcribe name JSON a=B…    name the speakers of a recording
+    transcribe voices …          saved voices: list, name, link, promote…
+    transcribe queue             what the service is doing
+    transcribe serve             the service itself (normally started on demand)
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from transcribe_service import protocol, render, voices
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def note(*args):
+    print(*args, file=sys.stderr, flush=True)
+
+
+# --- talking to the service ------------------------------------------------------------------
+
+
+def _connect():
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(str(protocol.socket_path()))
+    except OSError:
+        s.close()
+        raise
+    return s
+
+
+def start_service():
+    """Launch the service as a transient user unit (logs in the journal); without systemd,
+    as a detached process."""
+    script = str(ROOT / "scripts" / "service.sh")
+    note("[service] not running: starting it")
+    if shutil.which("systemd-run"):
+        command = ["systemd-run", "--user", "--unit=transcribe-service", "--collect", "--quiet"]
+        for v in ("PATH", "OLLAMA_HOST", "TRANSCRIBE_SOCKET"):
+            if os.environ.get(v):
+                command.append(f"--setenv={v}={os.environ[v]}")
+        # If the unit already exists (it is starting), this fails and it does not matter:
+        # we wait for the socket.
+        subprocess.run([*command, script], capture_output=True, check=False)
+    else:
+        subprocess.Popen(
+            [script],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def connect(wait=180):
+    try:
+        return _connect()
+    except OSError:
+        if os.environ.get("TRANSCRIBE_NO_AUTOSTART"):
+            raise SystemExit("The service is not running.") from None
+    start_service()
+    limit = time.time() + wait
+    while time.time() < limit:
+        try:
+            return _connect()
+        except OSError:
+            time.sleep(0.5)
+    raise SystemExit(
+        "The service does not start. Check `journalctl --user -u transcribe-service` or run it "
+        f"by hand to see the error: {ROOT / 'scripts' / 'service.sh'}"
+    )
+
+
+def ask(message, autostart=True):
+    """One request, one reply."""
+    with connect() if autostart else _connect() as s, s.makefile("rwb") as f:
+        protocol.write(f, message)
+        return protocol.read(f)
+
+
+def _final(m, id_):
+    if m.get("state") == "done":
+        return m["result"]
+    raise SystemExit(f"Job {id_} ended as «{m.get('state')}»: {m.get('error')}")
+
+
+def job(type_, params, wait=True):
+    """Submit a job and follow it to its result. With `wait=False`, return its id."""
+    with connect() as s, s.makefile("rwb") as f:
+        protocol.write(f, {"op": "submit", "type": type_, "params": params, "follow": wait})
+        r = protocol.read(f)
+        if not r or "id" not in r:
+            raise SystemExit(f"The service does not accept the job: {(r or {}).get('error')}")
+        id_ = r["id"]
+        if not wait:
+            return id_
+        try:
+            while (m := protocol.read(f)) is not None:
+                if "progress" in m:
+                    note(m["progress"])
+                else:
+                    return _final(m, id_)
+        except KeyboardInterrupt:
+            if ask({"op": "cancel", "id": id_}, autostart=False).get("cancelled"):
+                raise SystemExit("Cancelled.") from None
+            raise SystemExit(
+                f"Job {id_} was already running and continues in the service. When it ends, "
+                f"collect it with `transcribe run --collect {id_}` (it expires in an hour)."
+            ) from None
+    raise SystemExit(f"The connection to the service was lost (job {id_}).")
+
+
+# --- voice libraries -------------------------------------------------------------------------
+
+
+class Libraries:
+    def __init__(self, folder=None):
+        self.local_path, self.shared_path = voices.local_path(folder), voices.shared_path()
+        self.changed = False
+        try:
+            self.local, self.shared = voices.load(self.local_path), voices.load(self.shared_path)
+        except voices.VoiceError as e:
+            raise SystemExit(str(e)) from None
+
+    def save(self, local=True, shared=False):
+        if local:
+            voices.save(self.local_path, self.local)
+        if shared:
+            voices.save(self.shared_path, self.shared)
+
+    def has_someone_to_compare(self):
+        return bool(self.local.get("auto") or voices.candidates(self.local, self.shared))
+
+    def name(self, vid):
+        return voices.name_of(self.local, self.shared, vid) if vid in self.local["voices"] else None
+
+
+# --- files of a recording --------------------------------------------------------------------
+
+
+def save_json(j, d):
+    j.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+
+
+def _labels(d):
+    return render.labels(d.get("corrected_turns") or d["turns"], d.get("names"), d.get("voices"))
+
+
+def write_markdowns(j, d):
+    """Regenerate a transcript's .md files from its JSON (e.g. after naming speakers)."""
+    names, ids = d.get("names"), d.get("voices")
+    j.with_suffix(".md").write_text(render.to_markdown(j.stem, d["turns"], names, ids))
+    if "corrected_turns" in d:
+        j.with_name(f"{j.stem}.corrected.md").write_text(
+            render.to_markdown(j.stem, d["corrected_turns"], names, ids)
+        )
+
+
+def relabel_minutes(j, d, before):
+    """Replace the old labels in the minutes ("Speaker 2", "voice_a3f9c1") with the new ones."""
+    minutes = j.with_name(f"{j.stem}.minutes.md")
+    if not minutes.exists():
+        return
+    text = minutes.read_text()
+    after = _labels(d)
+    for h, old in before.items():
+        if after.get(h, old) != old:
+            text = re.sub(rf"\b{re.escape(old)}\b", after[h], text)
+    minutes.write_text(text)
+
+
+def propagate(libs, mapping, sources, skip=None):
+    """Carry a voice change (`mapping`: {old id: new id}) or a new name to the recordings
+    where that voice appears: update their JSON and regenerate their .md and minutes.
+    Returns how many were touched."""
+    touched = 0
+    for f in sources:
+        j = Path(f)
+        if j == skip or j.suffix != ".json" or not j.is_file():
+            continue
+        d = json.loads(j.read_text())
+        before, changed = _labels(d), False
+        for h, vid in list(d.get("voices", {}).items()):
+            if vid in mapping:
+                d["voices"][h] = mapping[vid]
+                if name := libs.name(mapping[vid]):
+                    d.setdefault("names", {})[h] = name
+                changed = True
+        if changed:
+            save_json(j, d)
+            write_markdowns(j, d)
+            relabel_minutes(j, d, before)
+            touched += 1
+    return touched
+
+
+def save_transcript(r, out, libs, attendees, quiet):
+    """Write the JSON and .md of a transcribed audio and recognise its voices."""
+    audio = Path(r["audio"])
+    j = out / f"{audio.stem}.json"
+    d = {
+        "audio": str(audio),
+        "asr": r["asr"],
+        "profile": r["profile"],
+        "language": r["language"],
+        "duration": r["duration"],
+        "segments": r["segments"],
+        "names": {},
+        "voices": {},
+        "voice_scores": {},
+        "attendees": attendees,
+        "words": r["words"],
+        "turns": r["turns"],
+    }
+    if r["prints"]:
+        rec = voices.recognize(libs.local, libs.shared, r["prints"], str(j))
+        d.update(names=rec["names"], voices=rec["voices"], voice_scores=rec["scores"])
+        libs.changed |= rec["changed"]
+        if libs.local.get("auto") and attendees:
+            libs.local.setdefault("attendees", {})[str(j)] = attendees
+            libs.changed = True
+        if not quiet:
+            for h in sorted(r["prints"]):
+                who = rec["names"].get(h) or rec["voices"].get(h)
+                best = next(iter(rec["scores"].get(h, {}).items()), None)
+                if who:
+                    detail = f" ({best[1]:.2f})" if best and best[0] == who else " (new)"
+                    note(f"[voices] {audio.stem}: {h} → {who}{detail}")
+                else:
+                    near = f" (closest: {best[0]} {best[1]:.2f})" if best else ""
+                    note(f"[voices] {audio.stem}: {h} not recognised{near}")
+    save_json(j, d)
+    write_markdowns(j, d)
+    return j, d
+
+
+def metadata(j, d):
+    """What can be told about a transcript without showing its content."""
+    speakers = {t["speaker"] for t in d["turns"]}
+    return {
+        "audio": d["audio"],
+        "json": str(j),
+        "md": str(j.with_suffix(".md")),
+        "duration_s": d.get("duration"),
+        "speakers": len(speakers),
+        "named": sum(bool(d.get("names", {}).get(h)) for h in speakers),
+        "turns": len(d["turns"]),
+        "words": sum(len(t["text"].split()) for t in d["turns"]),
+    }
+
+
+# --- LLM stage -------------------------------------------------------------------------------
+
+
+def llm_stage(jsons, args, correct, minutes):
+    """Shared glossary → correction (`<name>.corrected.md`) → minutes (`<name>.minutes.md`)
+    for a batch of saved transcripts, in a single job (one LLM load)."""
+    seed = [s.strip() for s in (args.glossary or "").split(",") if s.strip()]
+    reviewed = args.glossary_file
+    if reviewed is None and Path("glossary.txt").is_file():
+        reviewed = Path("glossary.txt")
+        note("[glossary] using ./glossary.txt (reviewed), no automatic extraction")
+    if reviewed:  # reviewed glossary: used as is
+        seed += [s.strip() for s in reviewed.read_text().splitlines() if s.strip()]
+    data = {j: json.loads(j.read_text()) for j in jsons}
+    # Prompts: the given language; otherwise Spanish for Spanish audio and the
+    # language-neutral English ones for anything else.
+    languages = {d.get("language") or "es" for d in data.values()}
+    prompt_lang = args.prompt_lang or ("es" if languages == {"es"} else "en")
+    repeated = len({j.stem for j in jsons}) < len(jsons)
+    key = {j: f"{i}-{j.stem}" if repeated else j.stem for i, j in enumerate(jsons)}
+    res = job(
+        "llm",
+        {
+            "files": {
+                key[j]: {
+                    "turns": d["turns"] if correct else d.get("corrected_turns") or d["turns"],
+                    "names": d.get("names"),
+                    "voices": d.get("voices"),
+                }
+                for j, d in data.items()
+            },
+            "seed": seed,
+            "auto": not reviewed,
+            "correct": correct,
+            "minutes": minutes,
+            "model": args.llm,
+            "prompt_lang": prompt_lang,
+        },
+    )
+    if correct:
+        for j, d in data.items():
+            d["corrected_turns"] = res["corrected"][key[j]]
+            d["glossary"] = res["glossary"]
+            save_json(j, d)
+            write_markdowns(j, d)
+            note(f"[ok] {j.with_name(f'{j.stem}.corrected.md')}")
+        if not reviewed:  # a proposal to review by hand and leave as ./glossary.txt
+            g = jsons[0].with_name("glossary.txt")
+            g.write_text("\n".join(res["glossary"]) + "\n")
+            note(f"[ok] {g}")
+    for j in data:
+        if key[j] in res["minutes"]:
+            md = j.with_name(f"{j.stem}.minutes.md")
+            md.write_text(f"# Minutes: {j.stem}\n\n{res['minutes'][key[j]]}\n")
+            note(f"[ok] {md}")
+
+
+def llm_options(ap):
+    ap.add_argument("--llm", help="Ollama model for the LLM stage (default: qwen3.8 q6)")
+    ap.add_argument(
+        "--glossary",
+        help="glossary seed: names and terms separated by commas (the LLM adds more)",
+    )
+    ap.add_argument(
+        "--glossary-file",
+        type=Path,
+        help="reviewed glossary, one term per line: only that one is used, no automatic "
+        "extraction (default: ./glossary.txt if it exists)",
+    )
+    ap.add_argument(
+        "--prompt-lang",
+        choices=["es", "en"],
+        help="language of the LLM prompts: es (tuned for Spanish) or en (language-neutral, "
+        "minutes in English). Default: es for Spanish audio, en otherwise",
+    )
+
+
+# --- transcribe run --------------------------------------------------------------------------
+
+
+def cmd_run(ap, args):
+    if bool(args.audios) == bool(args.collect):
+        ap.error("pass audios, or --collect ID")
+    if args.no_save and (args.out or args.correct or args.minutes):
+        ap.error("--no-save writes no files: it does not accept --out, --correct or --minutes")
+    if args.no_wait and (args.correct or args.minutes):
+        ap.error("--no-wait does not chain the LLM stage: use `transcribe correct` afterwards")
+    for a in args.audios:
+        if not a.is_file():
+            ap.error(f"the audio does not exist: {a}")
+
+    libs = Libraries(args.voices)
+    to_files = not args.no_save and (args.profile == "meeting" or args.out is not None)
+    # Without saving, known voices are still recognised (read-only) to put names.
+    read_only = {**libs.local, "auto": False}
+    compare = (
+        bool(voices.candidates(read_only, libs.shared))
+        if args.no_save
+        else (to_files and libs.has_someone_to_compare())
+    )
+    if args.collect:
+        m = ask({"op": "collect", "id": args.collect})
+        if m.get("state") in ("queued", "running"):
+            raise SystemExit(f"Job {args.collect} is still {m['state']}.")
+        result = _final(m, args.collect)
+        if not args.no_save:
+            to_files = to_files or any(r.get("profile") == "meeting" for r in result["audios"])
+    else:
+        params = {
+            "audios": [str(a.resolve()) for a in args.audios],
+            "profile": args.profile,
+            "asr": args.asr,
+            "language": args.language,
+            "prints": compare and not args.no_voices,
+            "ephemeral": args.no_save,
+        }
+        if args.no_wait:
+            print(job("transcribe", params, wait=False))
+            return
+        result = job("transcribe", params)
+
+    attendees = [s.strip() for s in (args.attendees or "").split(",") if s.strip()]
+    out = (args.out or Path("output")).resolve()  # the voices remember this path
+    jsons, metas, failures = [], [], 0
+    for r in result["audios"]:
+        if "error" in r:
+            note(f"[error] {r['audio']}: {r['error']}")
+            failures += 1
+        elif not to_files:
+            if args.json:
+                metas.append(
+                    {
+                        "audio": r["audio"],
+                        "duration_s": r["duration"],
+                        "speakers": len({t["speaker"] for t in r["turns"]}),
+                        "turns": len(r["turns"]),
+                        "words": sum(len(t["text"].split()) for t in r["turns"]),
+                    }
+                )
+            elif r["profile"] == "note":
+                print(render.plain_text(r["turns"]))
+            else:
+                names = (
+                    voices.recognize(read_only, libs.shared, r["prints"], "")["names"]
+                    if r["prints"]
+                    else {}
+                )
+                print(render.to_markdown(Path(r["audio"]).stem, r["turns"], names))
+        else:
+            out.mkdir(parents=True, exist_ok=True)
+            j, d = save_transcript(r, out, libs, attendees, quiet=args.json)
+            jsons.append(j)
+            metas.append(metadata(j, d))
+            note(f"[ok] {j.with_suffix('.md')}")
+    if libs.changed:
+        if expired := voices.purge(libs.local):
+            note(f"[voices] {expired} unnamed voices expired and deleted")
+        libs.save()
+    if jsons and (args.correct or args.minutes):
+        llm_stage(jsons, args, args.correct, args.minutes)
+    if args.json:
+        print(json.dumps({"files": metas, "failed": failures}, ensure_ascii=False, indent=1))
+    if failures:
+        sys.exit(1)
+
+
+def cmd_correct(ap, args):
+    llm_stage(args.jsons, args, not args.only_minutes, args.minutes or args.only_minutes)
+
+
+def cmd_queue(ap, args):
+    try:
+        jobs = ask({"op": "queue"}, autostart=False)["jobs"]
+    except OSError:
+        print("The service is not running (it starts by itself with the first job).")
+        return
+    if not jobs:
+        print("No jobs.")
+    for j in jobs:
+        print(f"{j['id']}  {j['type']:<12} {j['state']:<10} {j['seconds']} s")
+
+
+def cmd_serve(ap, args):
+    from transcribe_service import service
+
+    service.main()
+
+
+# --- transcribe name -------------------------------------------------------------------------
+
+
+def _prints_from_service(audio, segments, speakers):
+    return job(
+        "prints",
+        {"audio": str(Path(audio).resolve()), "segments": segments, "speakers": speakers},
+    )["prints"]
+
+
+def cmd_name(ap, args):
+    j = args.json.resolve()
+    d = json.loads(j.read_text())
+    assignments = dict(a.split("=", 1) for a in args.assignments)
+    known = {s["speaker"] for s in d["segments"]} | {t["speaker"] for t in d["turns"]}
+    if unknown := set(assignments) - known:
+        raise SystemExit(f"Not in the recording: {', '.join(sorted(unknown))}")
+    before = _labels(d)
+    d.setdefault("names", {}).update(assignments)
+    d.setdefault("voices", {})
+
+    if not args.no_save:
+        libs = Libraries(args.voices)
+        mapping, sources = {}, set()
+        # Whoever has no saved voice yet (library without automatic saving, or an expired
+        # voice) needs a print, and that means going back to the audio.
+        voiceless = [h for h in assignments if d["voices"].get(h) not in libs.local["voices"]]
+        new = {}
+        if voiceless:
+            audio = args.audio or Path(d.get("audio", ""))
+            if not audio.is_file():
+                raise SystemExit("The original audio is not there: pass it with --audio.")
+            new = _prints_from_service(audio, d["segments"] or None, voiceless)
+        try:
+            for h, name in assignments.items():
+                vid = d["voices"].get(h)
+                if vid in libs.local["voices"]:
+                    sources |= set(voices.sources_of(libs.local, libs.shared, vid))
+                    final, shared = voices.name_voice(
+                        libs.local, libs.shared, vid, name, args.force
+                    )
+                    mapping[vid] = final
+                    if shared:
+                        note(
+                            f"[voices] there is a shared voice «{name}»: if it is the same "
+                            f"person, `transcribe voices link {final} {name}`"
+                        )
+                elif h in new:
+                    final = voices.enroll(
+                        libs.local, libs.shared, name, new[h], str(j), h, args.force
+                    )
+                else:
+                    note(f"[voices] {h} has no stretch without overlap: {name}'s voice not saved")
+                    continue
+                d["voices"][h] = final
+                note(f"[voices] {h} → {name} ({final})")
+        except voices.VoiceError as e:
+            raise SystemExit(f"{e}\nNothing was changed.") from None
+        libs.save()
+        if others := propagate(libs, mapping, sources, skip=j):
+            note(f"[voices] name also applied in {others} earlier recordings")
+
+    save_json(j, d)
+    write_markdowns(j, d)
+    relabel_minutes(j, d, before)
+    note(f"[ok] names applied in {j.stem}")
+
+
+# --- transcribe voices -----------------------------------------------------------------------
+
+
+def _table(rows):
+    if not rows:
+        print("No voices saved.")
+        return
+    for r in rows:
+        pending = f"  {r['pending']} to confirm" if r["pending"] else ""
+        print(
+            f"{r['scope']:<8} {r['id']:<13} {r['name'] or '(unnamed)':<22} "
+            f"{r['recordings']:>3} rec. {r['seconds']:>5} s  last: {r['last']}"
+            f"{pending}  {r['notes']}".rstrip()
+        )
+
+
+def _suggestions(libs):
+    def who(vid, shared=False):
+        name = libs.shared["voices"][vid].get("name") if shared else libs.name(vid)
+        return f"{name} ({vid})" if name else vid
+
+    items = voices.suggest(libs.local, libs.shared)
+    if not items:
+        print("No suggestions.")
+    for s in items:
+        v = who(s["voice"])
+        if s["type"] == "link":
+            print(f"link     {v} ≈ shared {who(s['with'], True)}  {s['sim']:.2f}  {s['grade']}")
+        elif s["type"] == "merge":
+            print(f"merge    {v} ≈ {who(s['with'])}  {s['sim']:.2f}  {s['grade']}")
+        elif s["type"] == "confirm":
+            print(f"confirm  {v}: {s['n']} observations recognised with a borderline match")
+        elif s["type"] == "review":
+            print(
+                f"review   {v}: {Path(s['source']).stem} looks little like the rest "
+                f"({s['sim']:.2f})"
+            )
+        else:
+            print(f"promote  {v}: appears in {s['n']} recordings — a shared voice?")
+
+
+def _candidates(libs, vid, shared_only):
+    """`name<TAB>description` lines for completion, most likely first."""
+    seen, lines = set(), []
+    for name, sim, scope, _ in voices.similar(libs.local, libs.shared, vid):
+        if sim < voices.setting(libs.local, "suggest_threshold"):
+            break  # ordered by similarity: the rest are no longer candidates
+        if name not in seen and (scope == "shared" or not shared_only):
+            seen.add(name)
+            lines.append(f"{name}\t{sim:.2f} · {scope}")
+    if not shared_only:
+        taken = {libs.name(v) for v in libs.local["voices"] if v != vid}
+        for name, score, present, of in voices.attendee_contrast(
+            voices.sources_of(libs.local, libs.shared, vid), libs.local.get("attendees", {})
+        ):
+            if name not in seen and name not in taken and score > 0:
+                seen.add(name)
+                lines.append(f"{name}\tattendee in {present} of {of}")
+    return lines
+
+
+def cmd_voices(ap, args):
+    libs = Libraries(args.voices)
+    local, shared, force = libs.local, libs.shared, args.force
+    try:
+        if args.action in (None, "list"):
+            _table(voices.listing(local, shared))
+            if local.get("auto"):
+                print("Automatic saving: on in this project.")
+        elif args.action == "suggest":
+            _suggestions(libs)
+        elif args.action == "_voices":
+            for r in voices.listing(local, shared):
+                if r["scope"] == "project":
+                    print(f"{r['id']}\t{r['name'] or 'unnamed'} · {r['recordings']} rec.")
+        elif args.action == "_candidates":
+            print("\n".join(_candidates(libs, voices.find(local, args.voice), args.shared)))
+        elif args.action == "auto":
+            local["auto"] = args.value == "on"
+            libs.save()
+            if local["auto"]:
+                print(
+                    f"On in {libs.local_path.parent}: the voice print of everyone who speaks in "
+                    "the recordings you process here will be saved, named or not.\n"
+                    "It is biometric data: turn it on only where everyone has consented."
+                )
+            else:
+                print("Off. Voices already saved stay (`delete` to remove them).")
+        elif args.action == "name":
+            vid = voices.find(local, args.voice)
+            sources = voices.sources_of(local, shared, vid)
+            final, same = voices.name_voice(local, shared, vid, args.name, force)
+            libs.save()
+            n = propagate(libs, {vid: final}, sources)
+            print(f"{vid} → {args.name}" + (f" (merged into {final})" if final != vid else ""))
+            print(f"Name applied in {n} recordings.")
+            if same:
+                print(
+                    f"There is a shared voice «{args.name}»: if it is the same person, "
+                    f"`transcribe voices link {final} {args.name}`."
+                )
+        elif args.action == "merge":
+            a, b = voices.find(local, args.voice), voices.find(local, args.other)
+            sources = voices.sources_of(local, shared, b)
+            voices.merge(local, shared, a, b, force)
+            libs.save()
+            print(f"{b} merged into {a}; {propagate(libs, {b: a}, sources)} recordings updated.")
+        elif args.action in ("link", "promote"):
+            vid = voices.find(local, args.voice)
+            sources = voices.sources_of(local, shared, vid)
+            if args.action == "link":
+                cid = voices.link(local, shared, vid, voices.find(shared, args.shared), force)
+            else:
+                cid = voices.promote(local, shared, vid, force)
+            libs.save(shared=True)
+            n = propagate(libs, {vid: vid}, sources)
+            print(f"{vid} → shared {shared['voices'][cid]['name']} ({cid}); {n} recordings.")
+        elif args.action == "confirm":
+            vid = voices.find(local, args.voice)
+            done, outliers = voices.confirm(local, shared, vid, force)
+            libs.save()
+            print(f"{done} observations confirmed.")
+            for source, h, s in outliers:
+                print(
+                    f"Not confirmed, looks little alike ({s:.2f}): {Path(source).stem}/{h} (--force)"
+                )
+        elif args.action == "delete":
+            where = shared if args.shared else local
+            vid = voices.find(where, args.voice)
+            voices.delete(where, vid)
+            libs.save(local=not args.shared, shared=args.shared)
+            print(f"{vid} deleted. Transcripts already written do not change.")
+        elif args.action == "always":
+            cid = voices.find(shared, args.shared)
+            shared["voices"][cid]["always"] = args.value == "on"
+            libs.save(local=False, shared=True)
+            print(f"{cid}: always consulted = {args.value}")
+        elif args.action == "enroll":
+            if not args.audio.is_file():
+                raise SystemExit(f"the audio does not exist: {args.audio}")
+            voice_print = _prints_from_service(args.audio, None, None).get("speaker_0")
+            if not voice_print:
+                raise SystemExit("No print could be extracted from that audio (too short?).")
+            source = str(args.audio.resolve())
+            vid = voices.enroll(local, shared, args.name, voice_print, source, "speaker_0", force)
+            if args.shared:
+                voices.promote(local, shared, vid, force)
+            libs.save(shared=args.shared)
+            print(f"{args.name} ({vid}): {voice_print['sec']:.0f} s of voice saved.")
+    except voices.VoiceError as e:
+        raise SystemExit(f"{e}\nNothing was changed.") from None
+
+
+# --- command line ----------------------------------------------------------------------------
+
+
+def _voices_dir(ap):
+    ap.add_argument("--voices", type=Path, help="project voices folder (default ./voices)")
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog="transcribe",
+        description="Local transcription service: who said what, minutes and known voices",
+    )
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("run", help="transcribe audio files")
+    p.add_argument("audios", type=Path, nargs="*", help="input audio (m4a, mp3, wav…)")
+    p.add_argument("--out", type=Path, help="output folder (default ./output)")
+    p.add_argument(
+        "--profile",
+        choices=["meeting", "note"],
+        default="meeting",
+        help="meeting: several voices (meetings, calls). note: one person's voice message, "
+        "fast; without --out the text goes to stdout and nothing is saved",
+    )
+    p.add_argument(
+        "--asr",
+        choices=["dicow", "canary"],
+        default="dicow",
+        help="dicow: better with overlaps (default); canary: more readable on clean audio",
+    )
+    p.add_argument("--language", default="es", help="language of the audio (default es)")
+    p.add_argument("--correct", action="store_true", help="then correct with the local LLM")
+    p.add_argument("--minutes", action="store_true", help="then write the minutes (local LLM)")
+    llm_options(p)
+    _voices_dir(p)
+    p.add_argument("--no-voices", action="store_true", help="neither recognise nor save voices")
+    p.add_argument(
+        "--attendees", help="who was there, comma-separated: candidates when naming voices"
+    )
+    p.add_argument(
+        "--json", action="store_true", help="to stdout, only metadata as JSON (no content)"
+    )
+    p.add_argument("--no-wait", action="store_true", help="queue and exit; prints the job id")
+    p.add_argument("--collect", metavar="ID", help="collect the result of a --no-wait job")
+    p.add_argument(
+        "--no-save",
+        action="store_true",
+        help="leave no trace: the transcript goes to stdout and no file is written, no voice "
+        "saved, and the audio's name stays out of the service log (e.g. a public video)",
+    )
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("correct", help="LLM stage on saved transcripts: correction, minutes")
+    p.add_argument("jsons", type=Path, nargs="+", help="output/<name>.json from `run`")
+    p.add_argument("--minutes", action="store_true", help="also write the minutes")
+    p.add_argument(
+        "--only-minutes", action="store_true", help="only the minutes (uses a prior correction)"
+    )
+    llm_options(p)
+    p.set_defaults(func=cmd_correct)
+
+    p = sub.add_parser(
+        "name",
+        help="name the speakers of a recording and save their voice (with their consent)",
+    )
+    p.add_argument("json", type=Path, help="output/<name>.json from `run`")
+    p.add_argument("assignments", nargs="+", help='speaker_1=Ana "speaker_3=Luis Pérez"')
+    p.add_argument("--audio", type=Path, help="original audio, if the JSON's path is gone")
+    _voices_dir(p)
+    p.add_argument(
+        "--no-save",
+        action="store_true",
+        help="only rename this recording, without touching the voice library",
+    )
+    p.add_argument("--force", action="store_true", help="save even if it looks little alike")
+    p.set_defaults(func=cmd_name)
+
+    p = sub.add_parser("voices", help="saved voices: list, name, link, promote…")
+    _voices_dir(p)
+    p.add_argument(
+        "--force", action="store_true", help="go on even if the voices look little alike"
+    )
+    actions = p.add_subparsers(dest="action")
+    actions.add_parser("list", help="project and shared voices (default)")
+    actions.add_parser("suggest", help="proposals to link, merge, confirm or promote")
+    a = actions.add_parser("auto", help="automatic saving of voices in this project")
+    a.add_argument("value", choices=["on", "off"])
+    a = actions.add_parser("name", help="name a project voice")
+    a.add_argument("voice")
+    a.add_argument("name")
+    a = actions.add_parser("merge", help="two project voices are the same person")
+    a.add_argument("voice")
+    a.add_argument("other")
+    a = actions.add_parser("link", help="the project voice is one of the shared ones")
+    a.add_argument("voice")
+    a.add_argument("shared")
+    a = actions.add_parser("promote", help="move a voice up to the shared catalogue (or update it)")
+    a.add_argument("voice")
+    a = actions.add_parser("confirm", help="accept the borderline observations of a voice")
+    a.add_argument("voice")
+    a = actions.add_parser("delete", help="delete a voice (e.g. when consent is withdrawn)")
+    a.add_argument("voice")
+    a.add_argument("--shared", action="store_true", help="from the shared catalogue")
+    a = actions.add_parser("always", help="consult a shared voice in every project")
+    a.add_argument("shared")
+    a.add_argument("value", choices=["on", "off"])
+    a = actions.add_parser("enroll", help="enrol a voice from an audio where only they speak")
+    a.add_argument("audio", type=Path)
+    a.add_argument("name")
+    a.add_argument("--shared", action="store_true", help="and move it up to the shared catalogue")
+    actions.add_parser("_voices")  # for completion
+    a = actions.add_parser("_candidates")
+    a.add_argument("voice")
+    a.add_argument("--shared", action="store_true")
+    p.set_defaults(func=cmd_voices)
+
+    p = sub.add_parser("queue", help="what the service has queued or running")
+    p.set_defaults(func=cmd_queue)
+    p = sub.add_parser("serve", help="run the service (normally started on demand)")
+    p.set_defaults(func=cmd_serve)
+    return ap
+
+
+def main():
+    ap = build_parser()
+    args = ap.parse_args()
+    args.func(ap, args)
+
+
+if __name__ == "__main__":
+    main()

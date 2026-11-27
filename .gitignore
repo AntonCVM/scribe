@@ -1,4 +1,4 @@
-# Entorno y estado generado
+# Environment and generated state
 .venv/
 .direnv/
 .env.local
@@ -6,11 +6,11 @@
 __pycache__/
 .ruff_cache/
 
-# Modelos descargados (por defecto, si no se define VOICE_MODELS_DIR)
+# Downloaded models (default location when VOICE_MODELS_DIR is not set)
 models/
 
-# Audio y transcripciones: contienen datos de clientes, nunca al repo
-salida/
+# Audio and transcripts: client data, never in the repo
+output/
 *.wav
 *.m4a
 *.mp3
@@ -24,5 +24,5 @@ salida/
 *.webm
 *.mov
 
-# Huellas de voz: datos biométricos (art. 9 RGPD), nunca al repo
-voces/
+# Voice prints: biometric data (GDPR art. 9), never in the repo
+voices/

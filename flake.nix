@@ -1,5 +1,5 @@
 {
-  description = "transcribir-reuniones: toolchain (Python, uv, ffmpeg) para transcribir reuniones en local";
+  description = "transcribe-service: toolchain (Python, uv, ffmpeg) for the local transcription service";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -9,7 +9,7 @@
       pkgs = import nixpkgs { inherit system; };
     in
     {
-      # Solo el toolchain. Los paquetes de Python los fija uv.lock (uv sync --frozen).
+      # Toolchain only. Python packages are pinned by uv.lock (uv sync --frozen).
       devShells.${system}.default = pkgs.mkShell {
         packages = [
           pkgs.python312
@@ -17,15 +17,15 @@
           pkgs.ffmpeg
         ];
 
-        # uv usa este Python, nunca uno descargado.
+        # uv uses this Python, never a downloaded one.
         UV_PYTHON = "${pkgs.python312}/bin/python3.12";
         UV_PYTHON_DOWNLOADS = "never";
 
-        # Triton (torch.compile) busca libcuda con /sbin/ldconfig, que NixOS no tiene.
+        # Triton (torch.compile) looks for libcuda with /sbin/ldconfig, which NixOS lacks.
         TRITON_LIBCUDA_PATH = "/run/opengl-driver/lib";
 
-        # Las ruedas de PyPI (torch, etc.) esperan libstdc++/zlib de un Linux normal,
-        # y libcuda está en /run/opengl-driver/lib en NixOS.
+        # PyPI wheels (torch, etc.) expect libstdc++/zlib from a regular Linux,
+        # and libcuda lives in /run/opengl-driver/lib on NixOS.
         shellHook = ''
           export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib ]}:/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         '';

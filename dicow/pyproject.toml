@@ -1,13 +1,13 @@
 [project]
-name = "transcribir-dicow"
+name = "transcribe-dicow"
 version = "0.1.0"
-description = "Etapa ASR con DiCoW (Whisper condicionado por diarización), en su propio entorno"
+description = "ASR stage with DiCoW (diarization-conditioned Whisper), in its own environment"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-  # El código remoto de DiCoW_v3_MLC (trust_remote_code) se escribió para transformers 4.42;
-  # el entorno principal usa 5.x (NeMo), por eso este entorno va aparte.
-  "transformers==4.42.4",  # la de config.json de DiCoW_v3_MLC
-  "torch==2.12.0",  # la misma que el entorno principal: se comparte desde la caché de uv
+  # The remote code of DiCoW_v3_MLC (trust_remote_code) was written for transformers 4.42;
+  # the main environment uses 5.x (NeMo), hence this separate environment.
+  "transformers==4.42.4",  # the one in DiCoW_v3_MLC's config.json
+  "torch==2.12.0",  # same as the main environment: shared from the uv cache
   "numpy",
   "pandas",
   "soundfile",

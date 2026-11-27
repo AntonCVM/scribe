@@ -1,69 +1,164 @@
-# transcribir-reuniones
+# transcribe-service
 
-Transcribe reuniones en español distinguiendo hablantes, redacta actas y reconoce voces
-conocidas, en local (GPU NVIDIA):
+Local service (NVIDIA GPU) that transcribes meetings, calls and voice messages telling
+speakers apart, writes minutes and recognises known voices. Tuned for Spanish.
 
-- **Quién habla**: Nemotron 3 Diarization.
-- **Qué se dice**: DiCoW (Whisper condicionado por la diarización; recupera lo que se dice aunque
-  se pisen) o, con `--asr canary`, Canary-1B-v2 (más legible en audio limpio).
-- **Corrección y actas**: un LLM local vía [Ollama](https://ollama.com).
-- **Nombres**: huellas de voz locales (TitaNet).
+- **Who speaks**: Nemotron 3 Diarization.
+- **What is said**: DiCoW (Whisper conditioned on the diarization; it recovers what is said
+  even when people talk over each other) or, with `--asr canary`, Canary-1B-v2 (more
+  readable on clean audio).
+- **Correction and minutes**: a local LLM through [Ollama](https://ollama.com).
+- **Names**: local voice prints (TitaNet).
 
-## Requisitos
+A daemon acts as a single queue in front of the GPU and **stores nothing**: it receives
+audio paths and returns the result. The `transcribe` command is a light client that writes
+into the folder it is called from, so each client or project has its own `output/`, voices
+and glossary.
 
-- Linux con GPU NVIDIA y driver con soporte CUDA 13; ~12 GB de VRAM libres.
-- Python 3.12, [uv](https://docs.astral.sh/uv/) y `ffmpeg` en el PATH.
-- Para corrección y actas: Ollama con `qwen3.8:27b-q6-mtp` (o otro, con `--llm`; `OLLAMA_HOST` si
-  no está en `localhost:11434`). Si Ollama tiene un modelo fijado en memoria, libéralo antes.
+## Requirements
 
-Con Nix + direnv basta con entrar en la carpeta (`direnv allow` tras revisar `.envrc`).
+- Linux with an NVIDIA GPU and a driver supporting CUDA 13; ~12 GB of free VRAM.
+- Python 3.12, [uv](https://docs.astral.sh/uv/) and `ffmpeg` on the PATH.
+- For correction and minutes: Ollama with `qwen3.8:27b-q6-mtp` (or another, with `--llm`;
+  `OLLAMA_HOST` if it is not on `localhost:11434`). If Ollama has a model pinned in memory,
+  release it first.
 
-## Uso
+With Nix + direnv, entering the folder is enough (`direnv allow` after reviewing `.envrc`).
+
+## Installation
 
 ```sh
 uv sync --frozen
-cp .env.local.example .env.local   # opcional: dónde guardar modelos y huellas de voz
-uv run transcribir --corregir --acta --out salida reunion1.m4a reunion2.m4a
+cp .env.local.example .env.local   # optional: where to keep the models
 ```
 
-Varias grabaciones en un mismo comando se procesan por etapas: cada modelo se carga una vez.
-La etapa DiCoW usa su propio entorno (`dicow/`), que uv prepara solo la primera vez.
+The command ends up in `.venv/bin/transcribe`. To use it from any folder, link it into your
+PATH:
 
-Por cada reunión, en `salida/`:
+```sh
+ln -s "$PWD"/.venv/bin/transcribe ~/.local/bin/
+```
 
-| Archivo | Contenido |
+The service starts by itself with the first job (`scripts/service.sh`; with systemd, as the
+user unit `transcribe-service`: `journalctl --user -u transcribe-service`), frees the GPU
+after 5 min without work and exits after 30. `transcribe queue` shows what it is doing.
+
+## Usage
+
+From the client's or project's folder:
+
+```sh
+transcribe run --correct --minutes meeting1.m4a meeting2.m4a
+```
+
+Several recordings in one command are processed stage by stage: each model is loaded once.
+The DiCoW stage uses its own environment (`dicow/`), which uv prepares the first time.
+
+For each recording, in `./output/` (or `--out`):
+
+| File | Content |
 |---|---|
-| `reunion1.md` | Transcripción: `**Hablante N** [hh:mm:ss]: texto` |
-| `reunion1.corregido.md` | La misma, corregida por el LLM (`--corregir`) |
-| `reunion1.acta.md` | Acta: participantes, resumen, decisiones, tareas… (`--acta`) |
-| `reunion1.json` | Datos para reprocesar (segmentos, turnos, nombres…) |
-| `glosario.txt` | Glosario común del lote que generó el LLM |
+| `meeting1.md` | Transcript: `**Speaker N** [hh:mm:ss]: text` |
+| `meeting1.corrected.md` | The same, corrected by the LLM (`--correct`) |
+| `meeting1.minutes.md` | Minutes: participants, summary, decisions, tasks… (`--minutes`) |
+| `meeting1.json` | Data to reprocess (segments, turns, names…) |
+| `glossary.txt` | Glossary shared by the batch, proposed by the LLM |
 
-### Glosario
-
-El LLM genera un glosario común del lote. Revísalo y reutilízalo para ese cliente con
-`--glosario-archivo glosario.txt` (usa solo ese). `--glosario "Nombre, Empresa"` añade términos.
-
-### Solo la parte del LLM
+### Voice messages
 
 ```sh
-uv run transcribir-corregir salida/*.json --acta    # corrige y redacta actas
-uv run transcribir-corregir salida/*.json --solo-acta
+transcribe run --profile note message.ogg     # the text, to standard output; saves nothing
 ```
 
-### Nombres y huellas de voz
+A single voice, no diarization: fast, and the model stays loaded between consecutive notes.
+
+### Leaving no trace
 
 ```sh
-uv run transcribir-nombrar salida/reunion1.json speaker_0=Ana "speaker_2=Luis Pérez"
+transcribe run video.m4a --no-save            # the transcript with speakers, to stdout
 ```
 
-Pone los nombres en esa reunión y guarda la huella de voz de cada persona en `voces/`
-(`VOICE_PRINTS_DIR`). En las siguientes reuniones se reconocen solas. **Una huella de voz es un
-dato biométrico: guárdala solo con el consentimiento de la persona.** Con `--sin-guardar` solo
-renombra. El `speaker_N` de cada hablante está en el `.json` (`turns`).
+For one-off queries (a public video, someone else's audio): it writes no `output/`, saves no
+voices, and the file name does not appear in the service log. Voices you already know are
+still recognised, read-only.
 
-## Comprobaciones
+### Other languages
 
 ```sh
-./scripts/check.sh
+transcribe run call.m4a --language en --correct --minutes
+```
+
+`--language` is passed to the ASR (default `es`). The LLM prompts are in Spanish for Spanish
+audio and switch to the language-neutral English ones otherwise (minutes then come out in
+English); force either with `--prompt-lang es|en`. Only Spanish has been tested.
+
+### For agents and scripts
+
+```sh
+transcribe run call.wav --out /wherever --json
+```
+
+Only metadata goes to stdout (paths, duration, speakers, words), never the content; progress
+goes to stderr. `--no-wait` queues and returns an id; `--collect ID` picks it up later
+(uncollected results expire in an hour).
+
+### Glossary
+
+The LLM proposes a glossary shared by the batch (`output/glossary.txt`). Review it and leave
+it as `./glossary.txt` in the client's folder: from then on only that one is used.
+`--glossary "Name, Company"` adds terms; `--glossary-file` uses another file.
+
+### Only the LLM part
+
+```sh
+transcribe correct output/*.json --minutes     # corrects and writes minutes
+transcribe correct output/*.json --only-minutes
+```
+
+### Voices
+
+**A voice print is biometric data, named or not: keep it only with the person's consent.**
+
+```sh
+transcribe name output/meeting1.json speaker_0=Ana "speaker_2=Luis Pérez"
+```
+
+Puts the names in that recording and saves each person's voice in that folder's `./voices/`.
+In the project's following recordings they are recognised by themselves. With `--no-save` it
+only renames. Each speaker's `speaker_N` is in the `.json` (`turns`).
+
+If everyone who speaks in a project has consented, automatic saving also remembers whoever
+has no name yet:
+
+```sh
+transcribe voices auto on          # in the project's folder
+transcribe run meeting2.m4a --attendees "Ana, Luis"
+transcribe voices                  # project and shared voices
+transcribe voices suggest          # what to link, merge or confirm
+transcribe voices name voice_a3f9c1 Ana       # applied to all their recordings
+```
+
+Each new speaker gets a stable identifier (`voice_a3f9c1`) that repeats across recordings;
+naming them updates the earlier transcripts. Unnamed voices are deleted after 90 days
+without reappearing.
+
+Voices that appear in several projects (your own) go to the shared catalogue,
+`~/.local/share/transcribe/voices/`:
+
+```sh
+transcribe voices enroll my-note.ogg "My Name" --shared   # from audio that is only you
+transcribe voices always "My Name" on        # consult it in every project
+transcribe voices promote Ana                # move a project voice up (or update it)
+transcribe voices link voice_a3f9c1 Ana      # this project voice is that shared one
+transcribe voices delete Ana [--shared]      # e.g. when consent is withdrawn
+```
+
+A project only compares against the shared voices it has linked and those marked `always`.
+In fish, when naming or linking, Tab proposes candidates ordered by voice similarity and by
+the attendee lists.
+
+## Checks
+
+```sh
+./scripts/check.sh    # lint, format and tests (no GPU)
 ```
