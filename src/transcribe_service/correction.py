@@ -5,8 +5,13 @@ times or the number of turns. Every change is filtered word by word (`apply_with
 if it does not look like a recognition fix, the original is kept — better an ASR error than
 an invented sentence.
 
+Translation (`translate`) is a separate pass, after the correction and block by block like
+it: it cannot go through the word filter, so the corrected original is kept next to it.
+
 The prompts exist in Spanish (default, tuned for Spanish from Spain) and in English, which
-is language-neutral: use it for any other language (`prompt_lang`).
+is language-neutral. Correction and glossary follow the language of the transcript
+(`prompt_lang`); translation and minutes follow the language they write in: Spanish prompts
+for Spanish, the English ones (with `{language}` filled in) for any other.
 """
 
 import difflib
@@ -90,6 +95,19 @@ plazo, "sin asignar" / "—".
 Reglas: solo información presente en las notas; nada inventado ni supuesto. Mantén las horas de
 referencia. Si una sección queda vacía, escribe "Nada destacable".
 """,
+        "translate": """\
+Traduces al español de España transcripciones automáticas de reuniones (pueden tener errores
+de reconocimiento). Recibes turnos numerados con el hablante entre corchetes. Devuelve la
+traducción de cada turno, en el mismo orden y con exactamente el mismo número de turnos.
+
+- Traduce con fidelidad y en registro hablado: es habla espontánea y debe seguir pareciéndolo.
+  No resumas, no mejores el estilo, no quites muletillas ni repeticiones, no completes frases a
+  medias.
+- No añadas información ni explicaciones. No muevas texto de un turno a otro.
+- Nombres propios, organizaciones, productos y siglas: tal cual; no traduzcas ni expandas siglas.
+- Si un turno ya está en español, devuélvelo igual.
+Cada elemento de la respuesta es solo el texto del turno, sin el número ni el hablante.
+""",
         "terms": "Términos y nombres propios de estas reuniones",
         "chunk": "Fragmento",
     },
@@ -141,11 +159,11 @@ short bullets with the time in square brackets:
 - Questions or matters left open.
 - Clues about who each speaker is (name if someone addresses them, role, organisation).
 Use only what is in the fragment; do not invent. If something is unclear, leave it out.
-Write the notes in English.
+Write the notes in {language}.
 """,
         "minutes": """\
-You write the minutes of a meeting from notes taken fragment by fragment. Write in English.
-Markdown format, with exactly these sections:
+You write the minutes of a meeting from notes taken fragment by fragment. Write in {language}.
+Markdown format, with exactly these sections (headings translated into {language}):
 
 ## Participants
 Each speaker with their label as given (e.g. "Speaker 2") and, if the notes allow it, name,
@@ -163,10 +181,53 @@ unknown, "unassigned" / "—".
 Rules: only information present in the notes; nothing invented or assumed. Keep the reference
 times. If a section is empty, write "Nothing notable".
 """,
+        "translate": """\
+You translate automatic transcripts of meetings (they may contain recognition errors) into
+{language}. You receive numbered turns with the speaker in square brackets. Return the
+translation of each turn, in the same order and with exactly the same number of turns.
+
+- Translate faithfully and in spoken register: it is spontaneous speech and must still read
+  like it. Do not summarise, improve the style, remove fillers or repetitions, or complete
+  unfinished sentences.
+- Add no information or explanations. Do not move text between turns.
+- Proper names, organisations, products and acronyms: as they are; do not translate or expand
+  acronyms.
+- If a turn is already in {language}, return it unchanged.
+Each element of the answer is only the text of the turn, without the number or the speaker.
+""",
         "terms": "Terms and proper names from these meetings",
         "chunk": "Fragment",
     },
 }
+
+# Names for the prompts; any other code goes as is ("the language with code ja").
+LANGUAGES = {
+    "es": "Spanish (Spain)",
+    "en": "English",
+    "fr": "French",
+    "de": "German",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "pt-BR": "Brazilian Portuguese",
+    "ca": "Catalan",
+    "gl": "Galician",
+    "eu": "Basque",
+    "nl": "Dutch",
+}
+
+
+def prompts_for(lang):
+    """Prompts to write in `lang`: the Spanish ones for Spanish, the English ones otherwise,
+    with the language filled in."""
+    if lang == "es":
+        return PROMPTS["es"]
+    name = LANGUAGES.get(lang) or f"the language with code {lang}"
+    return {k: v.replace("{language}", name) for k, v in PROMPTS["en"].items()}
+
+
+def check_cancelled():
+    """Raise if the running job was cancelled. The service replaces it; here, never."""
+
 
 # Progress. The service replaces this module-level `print` to forward it to clients.
 print = functools.partial(print, flush=True)
@@ -283,6 +344,7 @@ def extract_glossary(host, model, turns_by_file, seed=(), lang="es", max_words=2
         text = " ".join(t["text"] for t in turns).split()
         for i in range(0, len(text), max_words):
             fragment = " ".join(text[i : i + max_words])
+            check_cancelled()
             try:
                 found += _chat(
                     host, model, prompts["extract"], fragment, _list_schema("terms"), "terms"
@@ -327,8 +389,38 @@ def unload(model=None):
         pass
 
 
-def _terms_line(glossary, lang):
-    return f"\n{PROMPTS[lang]['terms']}: {', '.join(glossary)}\n" if glossary else ""
+def _terms_line(glossary, prompts):
+    return f"\n{prompts['terms']}: {', '.join(glossary)}\n" if glossary else ""
+
+
+def _per_turn(host, model, system, turns, file):
+    """Send the turns in blocks of ~600 words and get one text back per turn. A block that
+    fails is split (at temperature 0 repeating it gives the same); a single turn that still
+    fails gets None. Returns (texts, failed turns)."""
+    texts, failed = [None] * len(turns), 0
+    pending = list(_blocks(turns))
+    while pending:
+        check_cancelled()
+        idx = pending.pop(0)
+        entry = "\n".join(f"{k + 1}. [{turns[i]['speaker']}] {turns[i]['text']}"
+                          for k, i in enumerate(idx))  # fmt: skip
+        try:
+            out = _chat(
+                host, model, system, entry, _list_schema("turns", len(idx), len(idx)), "turns"
+            )
+            if len(out) != len(idx):
+                raise ValueError("different number of turns")
+        except (OSError, KeyError, ValueError) as e:
+            if len(idx) > 1:
+                print(f"[llm] {file}: block of {len(idx)} turns failed ({e}), splitting it")
+                half = len(idx) // 2
+                pending[:0] = [idx[:half], idx[half:]]
+            else:
+                failed += 1
+            continue
+        for i, new in zip(idx, out, strict=True):
+            texts[i] = PREFIX.sub("", new).strip()
+    return texts, failed
 
 
 def correct(turns_by_file, model=None, seed=(), auto=True, lang="es"):
@@ -341,54 +433,61 @@ def correct(turns_by_file, model=None, seed=(), auto=True, lang="es"):
     host = ollama_host()
     model = model or DEFAULT_LLM
     glossary = extract_glossary(host, model, turns_by_file, seed, lang) if auto else list(seed)
-    system = PROMPTS[lang]["correct"] + _terms_line(glossary, lang)
+    system = PROMPTS[lang]["correct"] + _terms_line(glossary, PROMPTS[lang])
     result = {}
     for file, turns in turns_by_file.items():
         t0 = time.time()
         corrected = [dict(t) for t in turns]
-        changed = rejected = failed_blocks = 0
-        pending = list(_blocks(turns))
-        while pending:
-            idx = pending.pop(0)
-            entry = "\n".join(f"{k + 1}. [{turns[i]['speaker']}] {turns[i]['text']}"
-                              for k, i in enumerate(idx))  # fmt: skip
-            try:
-                out = _chat(
-                    host, model, system, entry, _list_schema("turns", len(idx), len(idx)), "turns"
-                )
-                if len(out) != len(idx):
-                    raise ValueError("different number of turns")
-            except (OSError, KeyError, ValueError) as e:
-                # at temperature 0 repeating the same request gives the same: split the block
-                if len(idx) > 1:
-                    print(f"[llm] {file}: block of {len(idx)} turns failed ({e}), splitting it")
-                    half = len(idx) // 2
-                    pending[:0] = [idx[:half], idx[half:]]
-                else:
-                    failed_blocks += 1
-                continue
-            for i, new in zip(idx, out, strict=True):
-                text, ok, no = apply_with_filter(turns[i]["text"], PREFIX.sub("", new).strip())
+        changed = rejected = 0
+        texts, failed = _per_turn(host, model, system, turns, file)
+        for i, new in enumerate(texts):
+            if new is not None:
+                corrected[i]["text"], ok, no = apply_with_filter(turns[i]["text"], new)
                 changed += ok
                 rejected += no
-                corrected[i]["text"] = text
         result[file] = corrected
         print(
             f"[llm] {file}: {changed} changes accepted, {rejected} rejected, "
-            f"{failed_blocks} blocks failed, {time.time() - t0:.0f} s"
+            f"{failed} turns failed, {time.time() - t0:.0f} s"
         )
     return result, glossary
 
 
+def translate(turns_by_file, target, model=None, glossary=()):
+    """Translate each file's turns into `target` (a language code), turn by turn: speakers
+    and times stay. A turn that cannot be translated keeps its original text.
+
+    Returns {file: translated turns}."""
+    host = ollama_host()
+    model = model or DEFAULT_LLM
+    prompts = prompts_for(target)
+    system = prompts["translate"] + _terms_line(glossary, prompts)
+    result = {}
+    for file, turns in turns_by_file.items():
+        t0 = time.time()
+        texts, failed = _per_turn(host, model, system, turns, file)
+        result[file] = [
+            dict(t, text=new) if new else dict(t) for t, new in zip(turns, texts, strict=True)
+        ]
+        untranslated = failed + sum(1 for t, new in zip(turns, texts, strict=True)
+                                    if new == "" and t["text"].strip())  # fmt: skip
+        print(
+            f"[llm] {file}: translated into {target}, {untranslated} turns left as they were, "
+            f"{time.time() - t0:.0f} s"
+        )
+    return result
+
+
 def write_minutes(lines_by_file, model=None, glossary=(), lang="es", max_words=3000):
-    """Minutes per meeting: notes per fragment and a final synthesis, LLM already loaded.
+    """Minutes per meeting, written in `lang`: notes per fragment and a final synthesis.
 
     `lines_by_file`: {file: ["[hh:mm:ss] Speaker N: text", ...]}.
     Returns {file: markdown}.
     """
     host = ollama_host()
     model = model or DEFAULT_LLM
-    prompts, extra = PROMPTS[lang], _terms_line(glossary, lang)
+    prompts = prompts_for(lang)
+    extra = _terms_line(glossary, prompts)
     minutes = {}
     for file, lines in lines_by_file.items():
         t0 = time.time()
@@ -403,6 +502,7 @@ def write_minutes(lines_by_file, model=None, glossary=(), lang="es", max_words=3
             fragments.append(current)
         notes = []
         for k, frag in enumerate(fragments, 1):
+            check_cancelled()
             try:
                 notes.append(
                     f"### {prompts['chunk']} {k}\n"
@@ -410,6 +510,7 @@ def write_minutes(lines_by_file, model=None, glossary=(), lang="es", max_words=3
                 )
             except (OSError, KeyError, ValueError) as e:
                 print(f"[llm] {file}: notes for fragment {k} failed ({e})")
+        check_cancelled()
         try:
             minutes[file] = _chat_text(host, model, prompts["minutes"] + extra, "\n\n".join(notes))
         except (OSError, KeyError, ValueError) as e:

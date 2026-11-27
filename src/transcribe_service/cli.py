@@ -3,7 +3,8 @@
 The service (`service.py`) computes and returns; here the caller's folder conventions are
 applied and the files are written:
 
-- `./output/` (or `--out`): `<name>.json`, `.md`, `.corrected.md`, `.minutes.md`.
+- `./output/` (or `--out`): `<name>.json`, `.md`, `.corrected.md`, `.<lang>.md`
+  (translation), `.minutes.md`.
 - `./voices/library.json` (or `--voices`): this project's voices.
 - `~/.local/share/transcribe/voices/`: voices shared between projects.
 - `./glossary.txt`, if present: this project's reviewed glossary.
@@ -13,10 +14,12 @@ environment. Progress goes to stderr; stdout carries only the result (paths, met
 `--json`, or the text when nothing is saved).
 
     transcribe run AUDIO…        transcribe (meetings, calls, voice notes)
-    transcribe correct JSON…     LLM stage on saved transcripts: correction and/or minutes
+    transcribe correct JSON…     LLM stage on saved transcripts: correction, translation,
+                                 minutes
     transcribe name JSON a=B…    name the speakers of a recording
     transcribe voices …          saved voices: list, name, link, promote…
     transcribe queue             what the service is doing
+    transcribe cancel ID         cancel a job, queued or running
     transcribe serve             the service itself (normally started on demand)
 """
 
@@ -118,19 +121,27 @@ def job(type_, params, wait=True):
         id_ = r["id"]
         if not wait:
             return id_
-        try:
-            while (m := protocol.read(f)) is not None:
-                if "progress" in m:
-                    note(m["progress"])
-                else:
-                    return _final(m, id_)
-        except KeyboardInterrupt:
-            if ask({"op": "cancel", "id": id_}, autostart=False).get("cancelled"):
-                raise SystemExit("Cancelled.") from None
-            raise SystemExit(
-                f"Job {id_} was already running and continues in the service. When it ends, "
-                f"collect it with `transcribe run --collect {id_}` (it expires in an hour)."
-            ) from None
+        cancelling = False
+        while True:
+            try:
+                while (m := protocol.read(f)) is not None:
+                    if "progress" in m:
+                        note(m["progress"])
+                    elif m.get("state") == "cancelled":
+                        raise SystemExit("Cancelled.")
+                    else:
+                        return _final(m, id_)
+                break
+            except KeyboardInterrupt:
+                if cancelling:  # a second Ctrl-C: stop waiting, the service finishes cancelling
+                    raise SystemExit(f"Job {id_} is being cancelled in the service.") from None
+                r = ask({"op": "cancel", "id": id_}, autostart=False)
+                if not r.get("cancelled"):
+                    raise SystemExit(f"Job {id_} had already finished.") from None
+                if r.get("was") == "queued":
+                    raise SystemExit("Cancelled.") from None
+                note(f"[cancel] {id_}: it stops at its next step (Ctrl-C again to not wait)")
+                cancelling = True
     raise SystemExit(f"The connection to the service was lost (job {id_}).")
 
 
@@ -178,6 +189,8 @@ def write_markdowns(j, d):
         j.with_name(f"{j.stem}.corrected.md").write_text(
             render.to_markdown(j.stem, d["corrected_turns"], names, ids)
         )
+    for lang, turns in d.get("translations", {}).items():
+        j.with_name(f"{j.stem}.{lang}.md").write_text(render.to_markdown(j.stem, turns, names, ids))
 
 
 def relabel_minutes(j, d, before):
@@ -277,8 +290,10 @@ def metadata(j, d):
 
 
 def llm_stage(jsons, args, correct, minutes):
-    """Shared glossary → correction (`<name>.corrected.md`) → minutes (`<name>.minutes.md`)
-    for a batch of saved transcripts, in a single job (one LLM load)."""
+    """Shared glossary → correction (`<name>.corrected.md`) → translation (`<name>.<lang>.md`)
+    → minutes (`<name>.minutes.md`) for a batch of saved transcripts, in a single job (one LLM
+    load). Translation and minutes start from the correction if there is one."""
+    target = args.translate
     seed = [s.strip() for s in (args.glossary or "").split(",") if s.strip()]
     reviewed = args.glossary_file
     if reviewed is None and Path("glossary.txt").is_file():
@@ -287,6 +302,10 @@ def llm_stage(jsons, args, correct, minutes):
     if reviewed:  # reviewed glossary: used as is
         seed += [s.strip() for s in reviewed.read_text().splitlines() if s.strip()]
     data = {j: json.loads(j.read_text()) for j in jsons}
+    if not correct and not reviewed:  # translation and minutes: the earlier correction's glossary
+        for d in data.values():
+            seed += d.get("glossary") or []
+        seed = list(dict.fromkeys(seed))
     # Prompts: the given language; otherwise Spanish for Spanish audio and the
     # language-neutral English ones for anything else.
     languages = {d.get("language") or "es" for d in data.values()}
@@ -307,6 +326,7 @@ def llm_stage(jsons, args, correct, minutes):
             "seed": seed,
             "auto": not reviewed,
             "correct": correct,
+            "translate": target,
             "minutes": minutes,
             "model": args.llm,
             "prompt_lang": prompt_lang,
@@ -323,10 +343,17 @@ def llm_stage(jsons, args, correct, minutes):
             g = jsons[0].with_name("glossary.txt")
             g.write_text("\n".join(res["glossary"]) + "\n")
             note(f"[ok] {g}")
+    if target:
+        for j, d in data.items():
+            d.setdefault("translations", {})[target] = res["translated"][key[j]]
+            save_json(j, d)
+            write_markdowns(j, d)
+            note(f"[ok] {j.with_name(f'{j.stem}.{target}.md')}")
     for j in data:
         if key[j] in res["minutes"]:
             md = j.with_name(f"{j.stem}.minutes.md")
-            md.write_text(f"# Minutes: {j.stem}\n\n{res['minutes'][key[j]]}\n")
+            title = render.minutes_title(j.stem, res.get("minutes_lang") or "en")
+            md.write_text(f"{title}\n\n{res['minutes'][key[j]]}\n")
             note(f"[ok] {md}")
 
 
@@ -348,6 +375,19 @@ def llm_options(ap):
         help="language of the LLM prompts: es (tuned for Spanish) or en (language-neutral, "
         "minutes in English). Default: es for Spanish audio, en otherwise",
     )
+    ap.add_argument(
+        "--translate",
+        metavar="LANG",
+        type=language_code,
+        help="also translate the transcript into LANG (en, fr, pt-BR…) → <name>.LANG.md; the "
+        "minutes are then written in LANG",
+    )
+
+
+def language_code(value):
+    if not re.fullmatch(r"[a-z]{2,3}(-[A-Za-z]{2,4})?", value):
+        raise argparse.ArgumentTypeError(f"not a language code (en, fr, pt-BR…): {value!r}")
+    return value
 
 
 # --- transcribe run --------------------------------------------------------------------------
@@ -356,9 +396,13 @@ def llm_options(ap):
 def cmd_run(ap, args):
     if bool(args.audios) == bool(args.collect):
         ap.error("pass audios, or --collect ID")
-    if args.no_save and (args.out or args.correct or args.minutes):
-        ap.error("--no-save writes no files: it does not accept --out, --correct or --minutes")
-    if args.no_wait and (args.correct or args.minutes):
+    llm = args.correct or args.minutes or args.translate
+    if args.no_save and (args.out or llm):
+        ap.error(
+            "--no-save writes no files: it does not accept --out, --correct, --translate or "
+            "--minutes"
+        )
+    if args.no_wait and llm:
         ap.error("--no-wait does not chain the LLM stage: use `transcribe correct` afterwards")
     for a in args.audios:
         if not a.is_file():
@@ -431,7 +475,7 @@ def cmd_run(ap, args):
         if expired := voices.purge(libs.local):
             note(f"[voices] {expired} unnamed voices expired and deleted")
         libs.save()
-    if jsons and (args.correct or args.minutes):
+    if jsons and llm:
         llm_stage(jsons, args, args.correct, args.minutes)
     if args.json:
         print(json.dumps({"files": metas, "failed": failures}, ensure_ascii=False, indent=1))
@@ -440,7 +484,24 @@ def cmd_run(ap, args):
 
 
 def cmd_correct(ap, args):
-    llm_stage(args.jsons, args, not args.only_minutes, args.minutes or args.only_minutes)
+    correct = not (args.no_correct or args.only_minutes)
+    minutes = args.minutes or args.only_minutes
+    if not (correct or minutes or args.translate):
+        ap.error("--no-correct leaves nothing to do: add --translate or --minutes")
+    llm_stage(args.jsons, args, correct, minutes)
+
+
+def cmd_cancel(ap, args):
+    try:
+        r = ask({"op": "cancel", "id": args.id}, autostart=False)
+    except OSError:
+        raise SystemExit("The service is not running.") from None
+    if not r.get("cancelled"):
+        raise SystemExit(f"Nothing to cancel: {args.id} does not exist or has already finished.")
+    if r.get("was") == "running":
+        print(f"{args.id}: cancelling, it stops at its next step.")
+    else:
+        print(f"{args.id}: cancelled.")
 
 
 def cmd_queue(ap, args):
@@ -734,11 +795,18 @@ def build_parser():
     )
     p.set_defaults(func=cmd_run)
 
-    p = sub.add_parser("correct", help="LLM stage on saved transcripts: correction, minutes")
+    p = sub.add_parser(
+        "correct", help="LLM stage on saved transcripts: correction, translation, minutes"
+    )
     p.add_argument("jsons", type=Path, nargs="+", help="output/<name>.json from `run`")
     p.add_argument("--minutes", action="store_true", help="also write the minutes")
     p.add_argument(
-        "--only-minutes", action="store_true", help="only the minutes (uses a prior correction)"
+        "--no-correct",
+        action="store_true",
+        help="do not correct again: translate or write minutes from the existing correction",
+    )
+    p.add_argument(
+        "--only-minutes", action="store_true", help="only the minutes (= --no-correct --minutes)"
     )
     llm_options(p)
     p.set_defaults(func=cmd_correct)
@@ -800,6 +868,9 @@ def build_parser():
 
     p = sub.add_parser("queue", help="what the service has queued or running")
     p.set_defaults(func=cmd_queue)
+    p = sub.add_parser("cancel", help="cancel a job, queued or running")
+    p.add_argument("id", help="as shown by `transcribe queue` or `run --no-wait`")
+    p.set_defaults(func=cmd_cancel)
     p = sub.add_parser("serve", help="run the service (normally started on demand)")
     p.set_defaults(func=cmd_serve)
     return ap

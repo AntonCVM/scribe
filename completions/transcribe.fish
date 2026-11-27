@@ -1,6 +1,6 @@
 # Completions for `transcribe`. Candidates when naming or linking a voice come ordered by
 # voice similarity (and then by the attendee lists): hence -k, no re-sorting.
-set -l commands run correct name voices queue serve
+set -l commands run correct name voices queue cancel serve
 set -l actions list suggest auto name merge link promote confirm delete always enroll
 
 function __transcribe_voices_args
@@ -24,7 +24,10 @@ complete -c transcribe -n "not __fish_seen_subcommand_from $commands" -a correct
 complete -c transcribe -n "not __fish_seen_subcommand_from $commands" -a name -d "Name the speakers of a recording"
 complete -c transcribe -n "not __fish_seen_subcommand_from $commands" -a voices -d "Saved voices"
 complete -c transcribe -n "not __fish_seen_subcommand_from $commands" -a queue -d "What the service is doing"
+complete -c transcribe -n "not __fish_seen_subcommand_from $commands" -a cancel -d "Cancel a job"
 complete -c transcribe -n "not __fish_seen_subcommand_from $commands" -a serve -d "Run the service"
+complete -c transcribe -n "__fish_seen_subcommand_from cancel" \
+    -a "(transcribe queue 2>/dev/null | string match -r '^[0-9a-f]{8}')"
 
 complete -c transcribe -n "__fish_seen_subcommand_from run correct name" -F
 complete -c transcribe -n "__fish_seen_subcommand_from run" -l out -r -a "(__fish_complete_directories)" -d "Output folder"
@@ -34,6 +37,8 @@ complete -c transcribe -n "__fish_seen_subcommand_from run" -l language -x -d "L
 complete -c transcribe -n "__fish_seen_subcommand_from run" -l correct -d "Correct with the local LLM"
 complete -c transcribe -n "__fish_seen_subcommand_from run correct" -l minutes -d "Write the minutes"
 complete -c transcribe -n "__fish_seen_subcommand_from correct" -l only-minutes -d "Only the minutes"
+complete -c transcribe -n "__fish_seen_subcommand_from correct" -l no-correct -d "Reuse the earlier correction"
+complete -c transcribe -n "__fish_seen_subcommand_from run correct" -l translate -x -a "en es fr de it pt ca gl eu nl" -d "Also translate into"
 complete -c transcribe -n "__fish_seen_subcommand_from run correct" -l prompt-lang -x -a "es en" -d "Language of the LLM prompts"
 complete -c transcribe -n "__fish_seen_subcommand_from run correct" -l glossary -x -d "Glossary seed"
 complete -c transcribe -n "__fish_seen_subcommand_from run correct" -l glossary-file -r -d "Reviewed glossary"

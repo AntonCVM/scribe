@@ -60,6 +60,7 @@ For each recording, in `./output/` (or `--out`):
 |---|---|
 | `meeting1.md` | Transcript: `**Speaker N** [hh:mm:ss]: text` |
 | `meeting1.corrected.md` | The same, corrected by the LLM (`--correct`) |
+| `meeting1.en.md` | Translation into that language (`--translate en`) |
 | `meeting1.minutes.md` | Minutes: participants, summary, decisions, tasks… (`--minutes`) |
 | `meeting1.json` | Data to reprocess (segments, turns, names…) |
 | `glossary.txt` | Glossary shared by the batch, proposed by the LLM |
@@ -92,6 +93,17 @@ transcribe run call.m4a --language en --correct --minutes
 audio and switch to the language-neutral English ones otherwise (minutes then come out in
 English); force either with `--prompt-lang es|en`. Only Spanish has been tested.
 
+### Translation
+
+```sh
+transcribe run call.m4a --language en --correct --translate es --minutes
+transcribe correct output/call.json --no-correct --translate fr   # from the earlier correction
+```
+
+`--translate LANG` adds `call.LANG.md`, same speakers and times, translated turn by turn after
+the correction (the corrected original stays next to it to check against). The minutes are
+then written from the translation, in that language.
+
 ### For agents and scripts
 
 ```sh
@@ -100,7 +112,8 @@ transcribe run call.wav --out /wherever --json
 
 Only metadata goes to stdout (paths, duration, speakers, words), never the content; progress
 goes to stderr. `--no-wait` queues and returns an id; `--collect ID` picks it up later
-(uncollected results expire in an hour).
+(uncollected results expire in an hour). `transcribe cancel ID` cancels a job, queued or
+running (it stops at its next step); Ctrl-C while waiting does the same.
 
 ### Glossary
 
@@ -113,6 +126,7 @@ it as `./glossary.txt` in the client's folder: from then on only that one is use
 ```sh
 transcribe correct output/*.json --minutes     # corrects and writes minutes
 transcribe correct output/*.json --only-minutes
+transcribe correct output/*.json --no-correct --translate en
 ```
 
 ### Voices

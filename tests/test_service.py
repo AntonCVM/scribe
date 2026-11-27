@@ -7,9 +7,11 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -61,6 +63,8 @@ class WithService(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, env))
         self.enterContext(mock.patch.object(core, "process_batch", fake_batch))
         self.enterContext(mock.patch.object(core, "print", core.print))
+        self.enterContext(mock.patch.object(core, "check_cancelled", core.check_cancelled))
+        self.enterContext(mock.patch.object(service.correction, "check_cancelled", lambda: None))
         self.enterContext(mock.patch.object(service.correction, "print", print))
         self.enterContext(mock.patch.object(service, "log", lambda *a: None))
         self.enterContext(contextlib.chdir(self.project))
@@ -182,6 +186,60 @@ class WithService(unittest.TestCase):
         out, _ = self.run_cli("run", "--collect", b, "--json")
         self.assertEqual(len(json.loads(out)["files"]), 1)
 
+    def wait_state(self, id_, state):
+        for _ in range(500):
+            if any(
+                j["id"] == id_ and j["state"] == state for j in cli.ask({"op": "queue"})["jobs"]
+            ):
+                return
+            time.sleep(0.01)
+        self.fail(f"{id_} never got to {state}")
+
+    def blocking_batch(self, go):
+        """A batch that keeps asking whether to go on until `go` is set (or 5 s)."""
+
+        def batch(items, tmp):
+            limit = time.time() + 5
+            while not go.is_set() and time.time() < limit:
+                core.check_cancelled()
+                time.sleep(0.01)
+            return fake_batch(items, tmp)
+
+        return batch
+
+    def test_cancel_a_running_job(self):
+        params = {"audios": [str(self.audio)], "profile": "meeting", "asr": "dicow"}
+        go = threading.Event()
+        with mock.patch.object(core, "process_batch", self.blocking_batch(go)):
+            self.start_worker()
+            a = cli.job("transcribe", params, wait=False)
+            self.wait_state(a, "running")
+            out, _ = self.run_cli("cancel", a)
+            self.assertIn("cancelling", out)
+            self.wait_state(a, "cancelled")
+        self.assertEqual(cli.ask({"op": "collect", "id": a})["state"], "cancelled")
+        self.assertEqual(list((Path(self.tmp.name) / "run").glob("job-*")), [])
+        go.set()
+        result = cli.job("transcribe", params)  # the next job is not affected
+        self.assertEqual(len(result["audios"]), 1)
+        with self.assertRaises(SystemExit):
+            self.run_cli("cancel", a)  # already gone
+
+    def test_cancelling_one_job_of_a_joint_batch_lets_the_others_finish(self):
+        params = {"audios": [str(self.audio)], "profile": "meeting", "asr": "dicow"}
+        go = threading.Event()
+        a = cli.job("transcribe", params, wait=False)
+        b = cli.job("transcribe", params, wait=False)
+        with mock.patch.object(core, "process_batch", self.blocking_batch(go)):
+            self.start_worker()
+            self.wait_state(a, "running")
+            self.assertEqual(cli.ask({"op": "cancel", "id": a})["was"], "running")
+            self.wait_state(a, "cancelling")
+            go.set()
+            self.wait_state(b, "done")
+        self.assertEqual(cli.ask({"op": "collect", "id": a})["state"], "cancelled")
+        self.assertEqual(cli.ask({"op": "collect", "id": b})["state"], "done")
+
     def test_the_service_rejects_what_is_not_a_local_file(self):
         for audio in ("https://example.invalid/a.mp3", "relative.m4a", "/does/not/exist.m4a"):
             with self.assertRaises(SystemExit):
@@ -224,6 +282,88 @@ class WithService(unittest.TestCase):
         self.assertIn("Hola, ¿qué tal?", (out / "meeting.corrected.md").read_text())
         self.assertTrue((out / "meeting.minutes.md").read_text().startswith("# Minutes: meeting"))
         self.assertEqual((out / "glossary.txt").read_text(), "Term\n")
+
+    def test_translation_then_minutes_in_that_language(self):
+        self.start_worker()
+        self.run_cli("run", "meeting.m4a")
+        calls = {}
+
+        def fake_translate(turns_by_file, target, model, glossary):
+            calls["translate"] = (target, list(glossary))
+            return {k: [dict(t, text="salut ça va") for t in v] for k, v in turns_by_file.items()}
+
+        def fake_minutes(lines_by_file, model, glossary, lang):
+            calls["minutes"] = (lang, lines_by_file["meeting"])
+            return {k: "## Résumé\nRien" for k in lines_by_file}
+
+        j = self.project / "output" / "meeting.json"
+        d = json.loads(j.read_text())
+        d["glossary"] = ["Vega"]  # from an earlier correction
+        cli.save_json(j, d)
+        with (
+            mock.patch.object(service.correction, "translate", fake_translate),
+            mock.patch.object(service.correction, "write_minutes", fake_minutes),
+            mock.patch.object(service.correction, "unload", lambda model: None),
+        ):
+            self.run_cli("correct", "output/meeting.json", "--no-correct", "--translate", "fr",
+                         "--minutes")  # fmt: skip
+        self.assertEqual(calls["translate"], ("fr", ["Vega"]))
+        self.assertEqual(calls["minutes"][0], "fr")
+        self.assertIn("salut ça va", calls["minutes"][1][0])  # minutes from the translation
+        out = self.project / "output"
+        self.assertIn("**Speaker 1** [00:00:00]: salut ça va", (out / "meeting.fr.md").read_text())
+        self.assertFalse((out / "meeting.corrected.md").exists())
+        self.assertTrue((out / "meeting.minutes.md").read_text().startswith("# Compte rendu:"))
+        d = json.loads(j.read_text())
+        self.assertEqual(d["translations"]["fr"][0]["text"], "salut ça va")
+        self.assertEqual(d["turns"][0]["text"], "hola qué tal")  # the original stays
+        with self.assertRaises(SystemExit):
+            self.run_cli("correct", "output/meeting.json", "--translate", "French")
+        with self.assertRaises(SystemExit):
+            self.run_cli("correct", "output/meeting.json", "--no-correct")
+
+
+class Translation(unittest.TestCase):
+    def test_prompts_for_another_language(self):
+        p = service.correction.prompts_for("fr")
+        self.assertIn("into\nFrench.", p["translate"])
+        self.assertIn("Write in French", p["minutes"])
+        self.assertFalse(any("{language}" in v for v in p.values()))
+        self.assertIs(service.correction.prompts_for("es"), service.correction.PROMPTS["es"])
+
+    def test_turns_keep_speaker_and_time_and_failures_keep_the_original(self):
+        turns = [
+            {"speaker": "speaker_0", "start": 0.0, "end": 1.0, "text": "hola"},
+            {"speaker": "speaker_1", "start": 1.0, "end": 2.0, "text": "adiós"},
+        ]
+
+        def fake_chat(host, model, system, user, schema, field):
+            if "adiós" in user and "hola" in user:
+                raise ValueError("bad block")  # the block is split and retried turn by turn
+            if "adiós" in user:
+                raise ValueError("bad turn")
+            return ["1. [speaker_0] hello"]
+
+        with (
+            mock.patch.object(service.correction, "_chat", fake_chat),
+            mock.patch.object(service.correction, "print", lambda *a: None),
+        ):
+            out = service.correction.translate({"m": turns}, "en")["m"]
+        self.assertEqual([t["text"] for t in out], ["hello", "adiós"])
+        self.assertEqual([t["speaker"] for t in out], ["speaker_0", "speaker_1"])
+        self.assertEqual(turns[0]["text"], "hola")  # the input is not modified
+
+
+class StopChildren(unittest.TestCase):
+    def test_the_whole_process_group_is_stopped(self):
+        # like `uv run python …`: a parent whose child would survive a plain terminate()
+        process = subprocess.Popen(["bash", "-c", "sleep 30 & wait"], start_new_session=True)
+        core._children.add(process)
+        core.stop_children()
+        self.assertIsNotNone(process.returncode)
+        self.assertEqual(core._children, set())
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(process.pid, 0)  # nobody left in the group
 
 
 if __name__ == "__main__":

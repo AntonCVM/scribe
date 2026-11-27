@@ -1,5 +1,24 @@
 """From turns to readable text: speaker labels and Markdown. Standard library only."""
 
+# Title of the minutes in the language they are written in; any other, in English.
+MINUTES_TITLE = {
+    "es": "Acta",
+    "en": "Minutes",
+    "fr": "Compte rendu",
+    "de": "Protokoll",
+    "it": "Verbale",
+    "pt": "Ata",
+    "pt-BR": "Ata",
+    "ca": "Acta",
+    "gl": "Acta",
+    "eu": "Akta",
+    "nl": "Notulen",
+}
+
+
+def minutes_title(name, lang):
+    return f"# {MINUTES_TITLE.get(lang, 'Minutes')}: {name}"
+
 
 def hhmmss(seconds):
     s = int(seconds)

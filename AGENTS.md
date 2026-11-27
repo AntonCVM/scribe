@@ -20,8 +20,11 @@ client (you or an agent, from any folder)            service (one process, one q
 
 - `core.py`: audio → diarization → voice prints → ASR. Computes and returns; stores nothing.
 - `service.py`: daemon on a Unix socket (`$XDG_RUNTIME_DIR/transcribe/service.sock`, 0600).
-  One job at a time; `transcribe` jobs queued together go in one batch. Temporaries next to
-  the socket (in memory), deleted when each job ends and at start/stop. Frees the GPU after
+  One job at a time; `transcribe` jobs queued together go in one batch. A running job can be
+  cancelled: the stages call `check_cancelled()` between steps (each audio, Canary window,
+  LLM block) and the DiCoW subprocess is killed with its process group (also when the
+  service stops). Temporaries next to the socket (in memory), deleted when each job ends and
+  at start/stop. Frees the GPU after
   5 min idle and exits after 30. Protocol in `protocol.py`.
 - `cli.py`: client, a single `transcribe` command with subcommands. Starts the service if it
   is not running (`scripts/service.sh`, as the transient systemd user unit
@@ -64,7 +67,7 @@ slot on the GPU (asking for another frees the previous one).
 5. **Profile `note`** (voice message, one person): no diarization, Canary directly with
    windows cut by energy; Canary stays loaded between notes. Without `--out`, the text goes
    to stdout and nothing is written.
-6. **LLM stage** (`--correct`, `--minutes`; a separate job in the same queue), Ollama
+6. **LLM stage** (`--correct`, `--translate`, `--minutes`; a separate job in the same queue), Ollama
    `qwen3.8:27b-q6-mtp`, no thinking, `num_ctx` 16384; unloaded at the end (`keep_alive: 0`):
    - **Shared glossary of the batch** (`output/glossary.txt`): extraction per fragment and a
      consolidation. It is noisy; review it once per client and leave it as `./glossary.txt`
@@ -73,15 +76,23 @@ slot on the GPU (asking for another frees the previous one).
      failing blocks are split. **Per-word filter** (`apply_with_filter`): punctuation,
      capitals and accents always; substitutions only if they look alike letter-wise (≥0.5);
      insert/delete ≤1 word. It stops inventions.
+   - **Translation** (`--translate LANG`) → `<name>.LANG.md` and `translations.LANG` in the
+     JSON: a separate pass over the corrected text (or the raw one), same blocks and schema
+     as the correction, so speakers and times stay. Separate from the correction on purpose:
+     a translation cannot go through the word filter, and keeping the corrected original
+     next to it leaves a trace to check it against. A turn that fails keeps its original.
    - **Minutes** → `<name>.minutes.md`: notes per fragment of ~3000 words and a synthesis
-     with fixed sections. Inventing is forbidden.
-   - **Prompts** (`--prompt-lang`): `es` (tuned for Spanish from Spain, minutes in Spanish)
-     or `en` (language-neutral: keeps the transcript's language, minutes in English).
-     Default: `es` when all the audio is Spanish, `en` otherwise.
+     with fixed sections. Inventing is forbidden. Written from the translation if there is
+     one, and in its language; the title follows that language (`render.MINUTES_TITLE`).
+     Speaker labels stay `Speaker N` (they are what `name` replaces later).
+   - **Prompts**: correction and glossary follow the transcript (`--prompt-lang`: `es`, tuned
+     for Spanish from Spain, or `en`, language-neutral; default `es` when all the audio is
+     Spanish). Translation and minutes follow the language they write in: Spanish prompts for
+     `es`, otherwise the English ones with the language filled in (`prompts_for`).
 
 **Language**: `--language` (default `es`) is passed to both ASR models and stored in the
-JSON. Only Spanish has been run; other languages are untested. There is no language
-detection or translation stage yet.
+JSON. Only Spanish has been run; other languages are untested, and so is translation with
+the real LLM. There is no language detection yet.
 
 ## Voices
 
@@ -111,14 +122,17 @@ plus those marked `always`).
 ## Commands
 
 - `transcribe run AUDIO… [--profile meeting|note] [--asr …] [--language es] [--correct]
-  [--minutes] [--out DIR] [--attendees "A, B"] [--json] [--no-wait | --collect ID]`
+  [--translate LANG] [--minutes] [--out DIR] [--attendees "A, B"] [--json]
+  [--no-wait | --collect ID]`
   `--no-save`: everything to stdout, no file or voice saved, and the audio's name stays out
   of the progress and the journal (other jobs do log the file name).
-- `transcribe correct JSON… [--minutes|--only-minutes] [--prompt-lang es|en]` (LLM only)
+- `transcribe correct JSON… [--minutes|--only-minutes] [--no-correct] [--translate LANG]
+  [--prompt-lang es|en]` (LLM only; `--no-correct` reuses the earlier correction)
 - `transcribe name JSON speaker_1=Name …` (names in one recording; saves the voice)
 - `transcribe voices [list|suggest|auto on/off|name|merge|link|promote|confirm|delete|
   always|enroll AUDIO Name]`
-- `transcribe queue` (what the service holds); `transcribe serve` (the daemon)
+- `transcribe queue` (what the service holds); `transcribe cancel ID` (queued or running;
+  Ctrl-C on a waiting `run` does the same); `transcribe serve` (the daemon)
 
 ## Measured decisions (Oct 2026)
 
@@ -238,9 +252,10 @@ stateless service, voices scoped per project — but each piece exists elsewhere
 
 - Calibrate the voice thresholds and τ on real recordings; consider Meet2Notes' margin and
   fragment-agreement criteria.
-- Other languages: untested end to end; language detection and a translation stage.
-- Cancel a running job (today only queued ones). If the service dies in the middle of
-  DiCoW, that subprocess is orphaned until it finishes.
+- Other languages and translation: untested with the real models; language detection.
+- Translation and LLM stage for `--no-save` jobs (today they only print the transcript).
+- If the service is killed with SIGKILL in the middle of DiCoW, that subprocess is orphaned
+  until it finishes (SIGTERM does stop it).
 - Warn if Ollama does not load the LLM 100 % on GPU (query `/api/ps` after loading).
 - lhotse creates an empty `~/.lhotse/tools/` on import (fixed path, no variable). Harmless.
 - If recording with several microphones, evaluate separation/beamforming before the ASR.

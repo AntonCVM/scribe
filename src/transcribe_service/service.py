@@ -7,6 +7,9 @@ memory) deleted when each job ends. Uncollected results live in memory and expir
 
 - `transcribe` jobs queued at the same time are processed as one batch, to load each model
   once.
+- A running job can be cancelled: it stops at the next step (an audio, a Canary window, an
+  LLM block; DiCoW is stopped at once). In a joint batch, the batch only stops when all its
+  jobs are cancelled; otherwise the cancelled one's result is discarded.
 - After `TRANSCRIBE_UNLOAD_S` (300 s) without work it frees the GPU; after
   `TRANSCRIBE_EXIT_S` (1800 s) without work or pending results, it exits. The client starts
   it when needed (`scripts/service.sh`).
@@ -19,6 +22,7 @@ import collections
 import contextlib
 import functools
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -36,8 +40,13 @@ UNLOAD_S = float(os.environ.get("TRANSCRIBE_UNLOAD_S") or 300)
 EXIT_S = float(os.environ.get("TRANSCRIBE_EXIT_S") or 1800)
 EXPIRY_S = 3600  # uncollected results
 FINAL = ("done", "error", "cancelled")
+LANGUAGE_CODE = re.compile(r"^[a-z]{2,3}(-[A-Za-z]{2,4})?$")
 
 log = functools.partial(print, flush=True)
+
+
+class Cancelled(Exception):  # the running job was cancelled: a state, not a failure
+    pass
 
 
 class Job:
@@ -45,6 +54,7 @@ class Job:
         self.id = secrets.token_hex(4)
         self.type, self.params = type_, params
         self.state = "queued"
+        self.cancel_requested = False
         self.progress, self.result, self.error = [], None, None
         self.created, self.finished = time.time(), None
 
@@ -73,10 +83,14 @@ def validate(type_, p):
     elif type_ == "prints":
         file(p.get("audio"))
     elif type_ == "llm":
-        if not p.get("files") or not (p.get("correct") or p.get("minutes")):
-            raise ValueError("missing the files or what to do with them (correct, minutes)")
+        if not p.get("files") or not (p.get("correct") or p.get("minutes") or p.get("translate")):
+            raise ValueError(
+                "missing the files or what to do with them (correct, translate, minutes)"
+            )
         if p.get("prompt_lang", "es") not in correction.PROMPTS:
             raise ValueError(f"prompt_lang must be one of {', '.join(correction.PROMPTS)}")
+        if p.get("translate") and not LANGUAGE_CODE.match(str(p["translate"])):
+            raise ValueError("translate must be a language code such as en, fr or pt-BR")
     else:
         raise ValueError(f"unknown job type: {type_!r}")
 
@@ -87,9 +101,12 @@ class Service:
         self.cond = threading.Condition()
         self.jobs, self.queue = {}, collections.deque()
         self.running = []
+        self.abort = threading.Event()  # all of the running batch was cancelled
         self.last = time.time()
-        # Stage progress comes out of their modules' `print`: forward it to the clients.
+        # Stage progress comes out of their modules' `print`: forward it to the clients. And
+        # between steps they ask whether to go on.
         core.print = correction.print = self.report
+        core.check_cancelled = correction.check_cancelled = self.check_cancelled
 
     # --- what clients ask for ---
 
@@ -104,19 +121,38 @@ class Service:
         return job
 
     def cancel(self, id_):
+        """Returns the state the job was in when cancelled ("queued", "running"), or None if
+        there is nothing to cancel."""
         with self.cond:
             job = self.jobs.get(id_)
-            if job is None or job.state != "queued":
-                return False
-            self.queue.remove(job)
-            self._finish(job, "cancelled", error="cancelled before it started")
-            return True
+            if job is None or job.state in FINAL:
+                return None
+            if job.state == "queued":
+                self.queue.remove(job)
+                self._finish(job, "cancelled", error="cancelled before it started")
+                return "queued"
+            job.cancel_requested = True
+            if all(j.cancel_requested for j in self.running):
+                self.abort.set()
+        log(f"[queue] {id_}: cancelling")
+        return "running"
+
+    def check_cancelled(self):
+        if self.abort.is_set():
+            raise Cancelled
 
     def listing(self):
         now = time.time()
         with self.cond:
             return [
-                {"id": j.id, "type": j.type, "state": j.state, "seconds": round(now - j.created)}
+                {
+                    "id": j.id,
+                    "type": j.type,
+                    "state": "cancelling"
+                    if j.cancel_requested and j.state == "running"
+                    else j.state,
+                    "seconds": round(now - j.created),
+                }
                 for j in self.jobs.values()
             ]
 
@@ -192,12 +228,20 @@ class Service:
                 for job in batch:
                     job.state = "running"
                 self.running = batch
+                self.abort.clear()
                 self.cond.notify_all()
             try:
                 results = self._run(batch)
                 with self.cond:
                     for job, r in zip(batch, results, strict=True):
-                        self._finish(job, "done", result=r)
+                        if job.cancel_requested:
+                            self._finish(job, "cancelled", error="cancelled while running")
+                        else:
+                            self._finish(job, "done", result=r)
+            except Cancelled:
+                with self.cond:
+                    for job in batch:
+                        self._finish(job, "cancelled", error="cancelled while running")
             except Exception as e:  # noqa: BLE001 — a failing job must not bring the service down
                 if not isinstance(e, core.CoreError):
                     traceback.print_exc()
@@ -244,7 +288,15 @@ class Service:
         """Shared glossary → correction → minutes, with a single load of the LLM (Ollama)."""
         core.release_models()  # the LLM needs the whole VRAM
         model, files, lang = p.get("model"), p["files"], p.get("prompt_lang") or "es"
-        res = {"glossary": list(p.get("seed") or []), "corrected": {}, "minutes": {}}
+        target = p.get("translate")
+        res = {
+            "glossary": list(p.get("seed") or []),
+            "corrected": {},
+            "translated": {},
+            "minutes": {},
+            # minutes in the translation's language; otherwise in the prompts' one
+            "minutes_lang": target or lang,
+        }
         try:
             if p.get("correct"):
                 res["corrected"], res["glossary"] = correction.correct(
@@ -254,14 +306,18 @@ class Service:
                     auto=bool(p.get("auto")),
                     lang=lang,
                 )
+            text = {k: res["corrected"].get(k) or f["turns"] for k, f in files.items()}
+            if target:
+                res["translated"] = correction.translate(text, target, model, res["glossary"])
+                text = res["translated"]
             if p.get("minutes"):
                 lines = {
-                    k: render.minutes_lines(
-                        res["corrected"].get(k) or f["turns"], f.get("names"), f.get("voices")
-                    )
+                    k: render.minutes_lines(text[k], f.get("names"), f.get("voices"))
                     for k, f in files.items()
                 }
-                res["minutes"] = correction.write_minutes(lines, model, res["glossary"], lang)
+                res["minutes"] = correction.write_minutes(
+                    lines, model, res["glossary"], res["minutes_lang"]
+                )
         finally:
             correction.unload(model)
         return res
@@ -292,7 +348,8 @@ class Handler(socketserver.StreamRequestHandler):
             elif op == "queue":
                 protocol.write(out, {"jobs": service.listing()})
             elif op == "cancel":
-                protocol.write(out, {"cancelled": service.cancel(m.get("id"))})
+                was = service.cancel(m.get("id"))
+                protocol.write(out, {"cancelled": was is not None, "was": was})
             elif op == "stop":
                 protocol.write(out, {"ok": True})
                 os.kill(os.getpid(), signal.SIGTERM)
@@ -345,6 +402,8 @@ def main():
         try:
             server.serve_forever()
         finally:
+            service.abort.set()
+            core.stop_children()  # a DiCoW halfway through would otherwise be orphaned
             with contextlib.suppress(OSError):
                 path.unlink()
             left = clean_temporaries(path.parent)

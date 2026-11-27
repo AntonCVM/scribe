@@ -10,11 +10,12 @@ Requests ({"op": …}) and replies:
   {"state": "error" | "cancelled", "error": …}. Delivering the result deletes it.
 - `collect` {id} → the end of `follow` if it finished; otherwise {"state": "queued" | "running"}.
 - `queue` → {"jobs": [{id, type, state, seconds}]}.
-- `cancel` {id} → {"cancelled": bool} (only what is still queued).
+- `cancel` {id} → {"cancelled": bool, "was": "queued" | "running" | null}. A running job
+  stops at its next step and then ends as "cancelled".
 - `stop` → {"ok": true} and the service exits.
 
 Job types: `transcribe` {audios, profile, asr, language, prints, ephemeral}, `prints`
-{audio, segments, speakers} and `llm` {files, seed, auto, correct, minutes, model,
+{audio, segments, speakers} and `llm` {files, seed, auto, correct, translate, minutes, model,
 prompt_lang}.
 """
 

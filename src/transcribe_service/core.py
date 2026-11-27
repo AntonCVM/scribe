@@ -19,13 +19,16 @@ the previous one, and the last one stays loaded until the service has been idle 
 so a run of voice notes does not reload Canary every time.
 """
 
+import contextlib
 import functools
 import gc
 import itertools
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -42,6 +45,29 @@ print = functools.partial(print, flush=True)
 
 class CoreError(RuntimeError):
     pass
+
+
+def check_cancelled():
+    """Raise if the running job was cancelled: called between steps (each audio, each Canary
+    window). The service replaces it; here, never."""
+
+
+_children = set()  # running DiCoW subprocesses, to stop them if the job or the service ends
+
+
+def stop_children():
+    """Stop the DiCoW subprocesses (their whole process group: `uv run` and its Python) and
+    wait for them, so no one is left writing into a temporary directory being deleted."""
+    for process in list(_children):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        _children.discard(process)
 
 
 def configure_caches():
@@ -143,6 +169,7 @@ def diarize(wavs):
     model = resident_model("diar", _load_diarizer)
     result = {}
     for wav in wavs:
+        check_cancelled()
         t = time.time()
         with torch.inference_mode():
             pred = model.diarize(audio=[str(wav)], batch_size=1)
@@ -383,6 +410,7 @@ def transcribe_canary(wavs, diar, language, undiarized=()):
             windows = windows_of(diar[wav], len(audio) / sr)
         words = []
         for a, b in windows:
+            check_cancelled()
             words += transcribe_window(model, audio, sr, diar[wav], a, b, language[wav])
         result[wav] = words
         print(
@@ -410,10 +438,25 @@ def transcribe_dicow(wavs, diar, language, tmp):
         stdout=subprocess.PIPE,
         text=True,
         env={k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"},  # uses dicow/.venv
+        start_new_session=True,  # its own process group, to stop uv and its Python together
     )  # fmt: skip
-    for line in process.stdout:  # its progress, to whoever is following the job
-        print(line.rstrip())
-    if process.wait() != 0:
+    _children.add(process)
+
+    def forward():  # its progress, to whoever is following the job
+        for line in process.stdout:
+            print(line.rstrip())
+
+    reader = threading.Thread(target=forward, daemon=True)
+    reader.start()
+    try:
+        while process.poll() is None:
+            check_cancelled()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=0.5)
+    finally:
+        stop_children()
+        reader.join(timeout=5)
+    if process.returncode != 0:
         raise CoreError(f"The DiCoW stage failed (exit code {process.returncode}).")
     result = {}
     for w, it in zip(wavs, items, strict=True):
@@ -515,6 +558,7 @@ def voice_prints(wavs, diar, speakers=None):
     model = resident_model("prints", lambda: load_on_gpu(EncDecSpeakerLabelModel, PRINT_MODEL))
     result = {}
     for w in wavs:
+        check_cancelled()
         audio, sr = sf.read(str(w), dtype="float32")
         result[w] = prints_of(model, audio, sr, diar[w], speakers)
         print(f"[voices] {w.stem}: print of {len(result[w])} speakers")
@@ -544,6 +588,7 @@ def process_batch(items, tmp):
     """
     results, wavs = [None] * len(items), {}
     for i, it in enumerate(items):
+        check_cancelled()
         source = Path(it["audio"])
         try:
             # The WAV name is what shows up in the progress and in the service log: an
@@ -576,6 +621,7 @@ def process_batch(items, tmp):
         words = transcribe_canary(for_canary, diar, language, undiarized={wavs[i] for i in notes})
         turns = {w: turns_of(words[w], diar[w]) for w in for_canary}
     if for_dicow:
+        check_cancelled()
         release_models()  # DiCoW runs in another process and needs the VRAM
         turns.update(transcribe_dicow(for_dicow, diar, language, tmp))
 
