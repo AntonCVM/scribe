@@ -13,6 +13,10 @@ Standard library only: it starts instantly from any folder and without the model
 environment. Progress goes to stderr; stdout carries only the result (paths, metadata with
 `--json`, or the text when nothing is saved).
 
+The service is this machine's (started on demand) unless `SCRIBE_HOST` names another one
+(`host:port`, with a token in `SCRIBE_TOKEN` or `~/.config/scribe/token`). Either way the
+audio is uploaded with the job: the service never reads the client's disk.
+
     scribe run AUDIO…        transcribe (meetings, calls, voice notes)
     scribe correct JSON…     LLM stage on saved transcripts: correction, translation,
                                  minutes
@@ -28,7 +32,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -46,14 +49,16 @@ def note(*args):
 # --- talking to the service ------------------------------------------------------------------
 
 
-def _connect():
-    s = socket.socket(socket.AF_UNIX)
+def call(method, path, body=None):
+    """One request to a service that should be there: (status, data). Not reaching it, or
+    being refused the token, ends the command."""
     try:
-        s.connect(str(protocol.socket_path()))
-    except OSError:
-        s.close()
-        raise
-    return s
+        status, data = protocol.call(method, path, body)
+    except protocol.Unreachable as e:
+        raise SystemExit(f"The service is not running: {e}.") from None
+    if status == 401:
+        raise SystemExit(f"{protocol.describe()}: {data.get('error')}")
+    return status, data
 
 
 def start_service():
@@ -79,30 +84,55 @@ def start_service():
         )
 
 
-def connect(wait=180):
+def ensure_service(wait=180):
+    """Make sure the service answers and takes our token; on this machine's own socket,
+    start it if it is not running."""
     try:
-        return _connect()
-    except OSError:
-        if os.environ.get("SCRIBE_NO_AUTOSTART"):
-            raise SystemExit("The service is not running.") from None
-    start_service()
-    limit = time.time() + wait
-    while time.time() < limit:
-        try:
-            return _connect()
-        except OSError:
-            time.sleep(0.5)
-    raise SystemExit(
-        "The service does not start. Check `journalctl --user -u scribe` or run it "
-        f"by hand to see the error: {ROOT / 'scripts' / 'service.sh'}"
-    )
+        status, data = protocol.call("GET", "/v1/jobs")
+    except protocol.Unreachable as e:
+        if not protocol.is_local_default() or os.environ.get("SCRIBE_NO_AUTOSTART"):
+            raise SystemExit(f"The service is not running: {e}.") from None
+        start_service()
+        limit = time.time() + wait
+        while True:
+            try:
+                status, data = protocol.call("GET", "/v1/jobs")
+                break
+            except protocol.Unreachable:
+                if time.time() > limit:
+                    raise SystemExit(
+                        "The service does not start. Check `journalctl --user -u scribe` or "
+                        f"run it by hand to see the error: {ROOT / 'scripts' / 'service.sh'}"
+                    ) from None
+                time.sleep(0.5)
+    if status != 200:
+        raise SystemExit(f"{protocol.describe()}: {data.get('error') or f'HTTP {status}'}")
 
 
-def ask(message, autostart=True):
-    """One request, one reply."""
-    with connect() if autostart else _connect() as s, s.makefile("rwb") as f:
-        protocol.write(f, message)
-        return protocol.read(f)
+def send_audio(path, ephemeral=False):
+    """Upload an audio for a job; returns its upload id. An ephemeral job does not even tell
+    the service the file's name."""
+    path = Path(path)
+    name = f"audio{path.suffix}" if ephemeral else path.name
+    try:
+        return protocol.upload(path, name)
+    except protocol.Unreachable as e:
+        raise SystemExit(f"The service is not running: {e}.") from None
+    except (ValueError, OSError) as e:
+        raise SystemExit(f"The service did not take {path.name}: {e}") from None
+
+
+def collect(id_):
+    return call("POST", f"/v1/jobs/{id_}/collect")[1]
+
+
+def cancel(id_):
+    status, data = call("DELETE", f"/v1/jobs/{id_}")
+    return data if status == 200 else {"cancelled": False, "was": None}
+
+
+def queue():
+    return call("GET", "/v1/jobs")[1]["jobs"]
 
 
 def _final(m, id_):
@@ -111,20 +141,36 @@ def _final(m, id_):
     raise SystemExit(f"Job {id_} ended as «{m.get('state')}»: {m.get('error')}")
 
 
+def _next(response):
+    """The next JSON line of a streamed reply, or None when the stream ends."""
+    while line := response.readline():
+        if line.strip():
+            return json.loads(line)
+    return None
+
+
 def job(type_, params, wait=True):
     """Submit a job and follow it to its result. With `wait=False`, return its id."""
-    with connect() as s, s.makefile("rwb") as f:
-        protocol.write(f, {"op": "submit", "type": type_, "params": params, "follow": wait})
-        r = protocol.read(f)
-        if not r or "id" not in r:
-            raise SystemExit(f"The service does not accept the job: {(r or {}).get('error')}")
-        id_ = r["id"]
-        if not wait:
-            return id_
+    ensure_service()
+    body = {"type": type_, "params": params}
+    if not wait:
+        status, data = call("POST", "/v1/jobs", body)
+        if status != 200:
+            raise SystemExit(f"The service does not accept the job: {data.get('error')}")
+        return data["id"]
+    try:
+        response = protocol.open_request("POST", "/v1/jobs?follow=1", body)
+    except protocol.Unreachable as e:
+        raise SystemExit(f"The service is not running: {e}.") from None
+    with response:
+        if response.status != 200:
+            error = json.loads(response.read() or b"{}").get("error")
+            raise SystemExit(f"The service does not accept the job: {error}")
+        id_ = _next(response)["id"]
         cancelling = False
         while True:
             try:
-                while (m := protocol.read(f)) is not None:
+                while (m := _next(response)) is not None:
                     if "progress" in m:
                         note(m["progress"])
                     elif m.get("state") == "cancelled":
@@ -135,7 +181,7 @@ def job(type_, params, wait=True):
             except KeyboardInterrupt:
                 if cancelling:  # a second Ctrl-C: stop waiting, the service finishes cancelling
                     raise SystemExit(f"Job {id_} is being cancelled in the service.") from None
-                r = ask({"op": "cancel", "id": id_}, autostart=False)
+                r = cancel(id_)
                 if not r.get("cancelled"):
                     raise SystemExit(f"Job {id_} had already finished.") from None
                 if r.get("was") == "queued":
@@ -418,7 +464,7 @@ def cmd_run(ap, args):
         else (to_files and libs.has_someone_to_compare())
     )
     if args.collect:
-        m = ask({"op": "collect", "id": args.collect})
+        m = collect(args.collect)
         if m.get("state") in ("queued", "running"):
             raise SystemExit(f"Job {args.collect} is still {m['state']}.")
         result = _final(m, args.collect)
@@ -430,8 +476,17 @@ def cmd_run(ap, args):
             args.out is not None or any(r.get("profile") == "meeting" for r in result["audios"])
         )
     else:
+        ensure_service()
         params = {
-            "audios": [str(a.resolve()) for a in args.audios],
+            "audios": [
+                # `ref`: how the result names the audio. A saved transcript remembers where its
+                # audio is (to name voices later); an ephemeral one, only its file name.
+                {
+                    "upload": send_audio(a, ephemeral=args.no_save),
+                    "ref": a.name if args.no_save else str(a.resolve()),
+                }
+                for a in args.audios
+            ],
             "profile": args.profile,
             "asr": args.asr,
             "language": args.language,
@@ -497,10 +552,7 @@ def cmd_correct(ap, args):
 
 
 def cmd_cancel(ap, args):
-    try:
-        r = ask({"op": "cancel", "id": args.id}, autostart=False)
-    except OSError:
-        raise SystemExit("The service is not running.") from None
+    r = cancel(args.id)
     if not r.get("cancelled"):
         raise SystemExit(f"Nothing to cancel: {args.id} does not exist or has already finished.")
     if r.get("was") == "running":
@@ -511,29 +563,37 @@ def cmd_cancel(ap, args):
 
 def cmd_queue(ap, args):
     try:
-        jobs = ask({"op": "queue"}, autostart=False)["jobs"]
-    except OSError:
-        print("The service is not running (it starts by itself with the first job).")
-        return
+        protocol.call("GET", "/v1/health")
+    except protocol.Unreachable:
+        if protocol.is_local_default():
+            print("The service is not running (it starts by itself with the first job).")
+            return
+        raise SystemExit(f"Nothing answers at {protocol.describe()}.") from None
+    jobs = queue()
     if not jobs:
         print("No jobs.")
     for j in jobs:
-        print(f"{j['id']}  {j['type']:<12} {j['state']:<10} {j['seconds']} s")
+        who = f"  ({j['owner']})" if j.get("owner") else ""
+        print(f"{j['id']}  {j['type']:<12} {j['state']:<10} {j['seconds']} s{who}")
 
 
 def cmd_serve(ap, args):
     from scribe import service
 
-    service.main()
+    try:
+        service.main(args.listen)
+    except ValueError as e:
+        ap.error(str(e))
 
 
 # --- scribe name -----------------------------------------------------------------------------
 
 
 def _prints_from_service(audio, segments, speakers):
+    ensure_service()
     return job(
         "prints",
-        {"audio": str(Path(audio).resolve()), "segments": segments, "speakers": speakers},
+        {"upload": send_audio(audio), "segments": segments, "speakers": speakers},
     )["prints"]
 
 
@@ -876,7 +936,21 @@ def build_parser():
     p = sub.add_parser("cancel", help="cancel a job, queued or running")
     p.add_argument("id", help="as shown by `scribe queue` or `run --no-wait`")
     p.set_defaults(func=cmd_cancel)
-    p = sub.add_parser("serve", help="run the service (normally started on demand)")
+    p = sub.add_parser(
+        "serve",
+        help="run the service (normally started on demand)",
+        description="Serve on this user's Unix socket and, with --listen or SCRIBE_LISTEN, "
+        "on TCP for other machines (every request then needs a token from SCRIBE_TOKENS: a "
+        "file of `name token` lines, chmod 600). Under systemd socket activation, on the "
+        "sockets it passes.",
+    )
+    p.add_argument(
+        "--listen",
+        metavar="HOST:PORT",
+        action="append",
+        default=[],
+        help="also listen on TCP (repeatable), e.g. 127.0.0.1:8765 or a Tailscale address",
+    )
     p.set_defaults(func=cmd_serve)
     return ap
 

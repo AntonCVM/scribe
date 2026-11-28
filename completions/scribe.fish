@@ -48,6 +48,7 @@ complete -c scribe -n "__fish_seen_subcommand_from run" -l json -d "Only metadat
 complete -c scribe -n "__fish_seen_subcommand_from run" -l no-wait -d "Queue and exit"
 complete -c scribe -n "__fish_seen_subcommand_from run" -l collect -x -d "Collect a --no-wait job"
 complete -c scribe -n "__fish_seen_subcommand_from run name" -l no-save -d "Leave nothing saved"
+complete -c scribe -n "__fish_seen_subcommand_from serve" -l listen -x -d "Also listen on TCP (host:port, needs SCRIBE_TOKENS)"
 complete -c scribe -n "__fish_seen_subcommand_from run name voices" -l voices -r -a "(__fish_complete_directories)" -d "Project voices folder"
 complete -c scribe -n "__fish_seen_subcommand_from name voices" -l force -d "Go on even if the voices look little alike"
 

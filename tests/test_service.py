@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scribe import cli, core, service
+from scribe import cli, core, protocol, service
 from tests.test_voices import voice_print
 
 
@@ -46,7 +46,9 @@ def fake_batch(items, tmp):
     return out
 
 
-class WithService(unittest.TestCase):
+class ServiceFixture(unittest.TestCase):
+    """A service on a Unix socket in a temporary folder, a project folder with an audio."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
@@ -58,9 +60,12 @@ class WithService(unittest.TestCase):
             "SCRIBE_SOCKET": str(base / "run" / "service.sock"),
             "SCRIBE_NO_AUTOSTART": "1",
             "SCRIBE_SHARED_VOICES": str(base / "shared"),
+            "SCRIBE_TOKEN_FILE": str(base / "no-token"),
         }
         (base / "run").mkdir()
         self.enterContext(mock.patch.dict(os.environ, env))
+        for v in ("SCRIBE_HOST", "SCRIBE_TOKEN"):  # the caller's shell must not leak in
+            os.environ.pop(v, None)
         self.enterContext(mock.patch.object(core, "process_batch", fake_batch))
         self.enterContext(mock.patch.object(core, "print", core.print))
         self.enterContext(mock.patch.object(core, "check_cancelled", core.check_cancelled))
@@ -69,12 +74,17 @@ class WithService(unittest.TestCase):
         self.enterContext(mock.patch.object(service, "log", lambda *a: None))
         self.enterContext(contextlib.chdir(self.project))
         self.service = service.Service(base / "run")
-        self.server = service.Server(os.environ["SCRIBE_SOCKET"], service.Handler)
+        self.server = service.UnixServer(os.environ["SCRIBE_SOCKET"], service.Handler)
         self.server.service = self.service
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
+
+    def params(self, profile="meeting", asr="dicow"):
+        """A transcribe job's parameters, with a fresh upload of the test audio."""
+        audio = {"upload": cli.send_audio(self.audio), "ref": str(self.audio)}
+        return {"audios": [audio], "profile": profile, "asr": asr}
 
     def start_worker(self):
         threading.Thread(target=self.service.worker, daemon=True).start()
@@ -90,6 +100,27 @@ class WithService(unittest.TestCase):
             cli.main()
         return out.getvalue(), err.getvalue()
 
+    def wait_state(self, id_, state):
+        for _ in range(500):
+            if any(j["id"] == id_ and j["state"] == state for j in cli.queue()):
+                return
+            time.sleep(0.01)
+        self.fail(f"{id_} never got to {state}")
+
+    def blocking_batch(self, go):
+        """A batch that keeps asking whether to go on until `go` is set (or 5 s)."""
+
+        def batch(items, tmp):
+            limit = time.time() + 5
+            while not go.is_set() and time.time() < limit:
+                core.check_cancelled()
+                time.sleep(0.01)
+            return fake_batch(items, tmp)
+
+        return batch
+
+
+class WithService(ServiceFixture):
     def test_meeting_writes_to_output_and_returns_only_metadata(self):
         self.start_worker()
         out, err = self.run_cli("run", "meeting.m4a", "--json")
@@ -174,85 +205,69 @@ class WithService(unittest.TestCase):
         self.assertFalse((self.project / "output" / "broken.md").exists())
 
     def test_queue_joint_batch_cancel_and_collect(self):
-        params = {"audios": [str(self.audio)], "profile": "meeting", "asr": "dicow"}
-        a = cli.job("transcribe", params, wait=False)
-        b = cli.job("transcribe", params, wait=False)
-        c = cli.job("transcribe", params, wait=False)
-        self.assertEqual([j["state"] for j in cli.ask({"op": "queue"})["jobs"]], ["queued"] * 3)
-        self.assertTrue(cli.ask({"op": "cancel", "id": c})["cancelled"])
+        a = cli.job("transcribe", self.params(), wait=False)
+        b = cli.job("transcribe", self.params(), wait=False)
+        c = cli.job("transcribe", self.params(), wait=False)
+        self.assertEqual([j["state"] for j in cli.queue()], ["queued"] * 3)
+        self.assertTrue(cli.cancel(c)["cancelled"])
         sizes = []
         real = core.process_batch
         with mock.patch.object(
             core, "process_batch", lambda items, tmp: sizes.append(len(items)) or real(items, tmp)
         ):
             self.start_worker()
-            result = cli.job("transcribe", params)  # waits behind the others
+            result = cli.job("transcribe", self.params())  # waits behind the others
         self.assertEqual(sizes[0], 2)  # a and b, queued together, go in a single batch
         self.assertEqual(len(result["audios"]), 1)
-        self.assertEqual(cli.ask({"op": "collect", "id": a})["state"], "done")
-        self.assertEqual(cli.ask({"op": "collect", "id": a})["state"], "unknown")
-        self.assertEqual(cli.ask({"op": "collect", "id": c})["state"], "cancelled")
+        self.assertEqual(cli.collect(a)["state"], "done")
+        self.assertEqual(cli.collect(a)["state"], "unknown")
+        self.assertEqual(cli.collect(c)["state"], "cancelled")
         out, _ = self.run_cli("run", "--collect", b, "--json")
         self.assertEqual(len(json.loads(out)["files"]), 1)
 
-    def wait_state(self, id_, state):
-        for _ in range(500):
-            if any(
-                j["id"] == id_ and j["state"] == state for j in cli.ask({"op": "queue"})["jobs"]
-            ):
-                return
-            time.sleep(0.01)
-        self.fail(f"{id_} never got to {state}")
-
-    def blocking_batch(self, go):
-        """A batch that keeps asking whether to go on until `go` is set (or 5 s)."""
-
-        def batch(items, tmp):
-            limit = time.time() + 5
-            while not go.is_set() and time.time() < limit:
-                core.check_cancelled()
-                time.sleep(0.01)
-            return fake_batch(items, tmp)
-
-        return batch
-
     def test_cancel_a_running_job(self):
-        params = {"audios": [str(self.audio)], "profile": "meeting", "asr": "dicow"}
         go = threading.Event()
         with mock.patch.object(core, "process_batch", self.blocking_batch(go)):
             self.start_worker()
-            a = cli.job("transcribe", params, wait=False)
+            a = cli.job("transcribe", self.params(), wait=False)
             self.wait_state(a, "running")
             out, _ = self.run_cli("cancel", a)
             self.assertIn("cancelling", out)
             self.wait_state(a, "cancelled")
-        self.assertEqual(cli.ask({"op": "collect", "id": a})["state"], "cancelled")
+        self.assertEqual(cli.collect(a)["state"], "cancelled")
         self.assertEqual(list((Path(self.tmp.name) / "run").glob("job-*")), [])
         go.set()
-        result = cli.job("transcribe", params)  # the next job is not affected
+        result = cli.job("transcribe", self.params())  # the next job is not affected
         self.assertEqual(len(result["audios"]), 1)
         with self.assertRaises(SystemExit):
             self.run_cli("cancel", a)  # already gone
 
     def test_cancelling_one_job_of_a_joint_batch_lets_the_others_finish(self):
-        params = {"audios": [str(self.audio)], "profile": "meeting", "asr": "dicow"}
         go = threading.Event()
-        a = cli.job("transcribe", params, wait=False)
-        b = cli.job("transcribe", params, wait=False)
+        a = cli.job("transcribe", self.params(), wait=False)
+        b = cli.job("transcribe", self.params(), wait=False)
         with mock.patch.object(core, "process_batch", self.blocking_batch(go)):
             self.start_worker()
             self.wait_state(a, "running")
-            self.assertEqual(cli.ask({"op": "cancel", "id": a})["was"], "running")
+            self.assertEqual(cli.cancel(a)["was"], "running")
             self.wait_state(a, "cancelling")
             go.set()
             self.wait_state(b, "done")
-        self.assertEqual(cli.ask({"op": "collect", "id": a})["state"], "cancelled")
-        self.assertEqual(cli.ask({"op": "collect", "id": b})["state"], "done")
+        self.assertEqual(cli.collect(a)["state"], "cancelled")
+        self.assertEqual(cli.collect(b)["state"], "done")
 
-    def test_the_service_rejects_what_is_not_a_local_file(self):
-        for audio in ("https://example.invalid/a.mp3", "relative.m4a", "/does/not/exist.m4a"):
+    def test_a_job_only_takes_uploads_and_each_one_once(self):
+        mine = self.params()
+        for audios in (
+            [str(self.audio)],  # a path: the service reads nothing of the client's disk
+            [{"upload": "0123abcd", "ref": "x"}],  # an upload that does not exist
+            mine["audios"] * 2,  # the same upload twice
+        ):
             with self.assertRaises(SystemExit):
-                cli.job("transcribe", {"audios": [audio], "profile": "meeting", "asr": "dicow"})
+                cli.job("transcribe", {**mine, "audios": audios}, wait=False)
+        cli.job("transcribe", mine, wait=False)
+        with self.assertRaises(SystemExit):
+            cli.job("transcribe", mine, wait=False)  # already used by the job before
 
     def test_a_core_failure_arrives_as_an_error(self):
         self.start_worker()
@@ -261,7 +276,7 @@ class WithService(unittest.TestCase):
             raise core.CoreError("Only 1.0 GB of VRAM free")
 
         with mock.patch.object(core, "process_batch", fails), self.assertRaises(SystemExit) as end:
-            cli.job("transcribe", {"audios": [str(self.audio)], "profile": "note", "asr": "canary"})
+            cli.job("transcribe", self.params(profile="note", asr="canary"))
         self.assertIn("VRAM", str(end.exception.code))
         self.assertEqual(list((Path(self.tmp.name) / "run").glob("job-*")), [])
 
@@ -330,6 +345,114 @@ class WithService(unittest.TestCase):
             self.run_cli("correct", "output/meeting.json", "--translate", "French")
         with self.assertRaises(SystemExit):
             self.run_cli("correct", "output/meeting.json", "--no-correct")
+
+
+class OverTheNetwork(ServiceFixture):
+    """The same service, also on TCP with tokens: what another machine (or VM) would use."""
+
+    LAPTOP, VM = "a" * 40, "b" * 40
+
+    def setUp(self):
+        super().setUp()
+        self.tcp = service.bind_tcp(("127.0.0.1", 0), {self.LAPTOP: "laptop", self.VM: "vm"})
+        self.tcp.service = self.service
+        threading.Thread(target=self.tcp.serve_forever, daemon=True).start()
+        self.addCleanup(self.tcp.server_close)
+        self.addCleanup(self.tcp.shutdown)
+        self.address = f"127.0.0.1:{self.tcp.server_address[1]}"
+
+    def as_client(self, token):
+        """From here on the client talks TCP, with this token (None: without one)."""
+        os.environ["SCRIBE_HOST"] = self.address
+        os.environ.pop("SCRIBE_TOKEN", None)
+        if token:
+            os.environ["SCRIBE_TOKEN"] = token
+
+    def as_local(self):
+        os.environ.pop("SCRIBE_HOST", None)
+        os.environ.pop("SCRIBE_TOKEN", None)
+
+    def test_without_a_valid_token_nothing_is_accepted(self):
+        for token in (None, "c" * 40):
+            self.as_client(token)
+            with self.assertRaises(SystemExit) as end:
+                self.run_cli("run", "meeting.m4a")
+            self.assertIn("token", str(end.exception.code))
+            self.assertEqual(protocol.call("GET", "/v1/health")[0], 200)  # health is public
+            self.assertEqual(protocol.call("GET", "/v1/jobs")[0], 401)
+        self.assertEqual(self.service.uploads, {})
+
+    def test_a_remote_run_writes_on_the_client_and_the_service_never_sees_its_paths(self):
+        self.start_worker()
+        seen = []
+        real = core.process_batch
+        self.as_client(self.LAPTOP)
+        with mock.patch.object(
+            core, "process_batch", lambda items, tmp: seen.extend(items) or real(items, tmp)
+        ):
+            out, _ = self.run_cli("run", "meeting.m4a", "--json")
+        self.assertEqual(json.loads(out)["failed"], 0)
+        d = json.loads((self.project / "output" / "meeting.json").read_text())
+        self.assertEqual(d["audio"], str(self.audio))  # the client remembers its own path
+        self.assertFalse(seen[0]["audio"].startswith(str(self.project)))  # a copy it was sent
+        self.assertEqual(list((Path(self.tmp.name) / "run").glob("job-*")), [])  # and deleted
+
+    def test_each_token_sees_only_its_own_jobs(self):
+        self.as_client(self.LAPTOP)
+        id_ = cli.job("transcribe", self.params(), wait=False)
+        theirs = cli.send_audio(self.audio)
+        self.as_client(self.VM)
+        self.assertEqual(cli.queue(), [])
+        self.assertFalse(cli.cancel(id_)["cancelled"])
+        self.assertEqual(cli.collect(id_)["state"], "unknown")
+        self.assertEqual(protocol.call("POST", "/v1/stop")[0], 403)  # only the owner stops it
+        with self.assertRaises(SystemExit):  # nor can it use another client's upload
+            cli.job("transcribe", {**self.params(), "audios": [{"upload": theirs}]}, wait=False)
+        self.as_local()  # the machine's owner sees everything, and whose it is
+        (job,) = [j for j in cli.queue() if j["id"] == id_]
+        self.assertEqual(job["owner"], "laptop")
+
+    def test_requests_from_web_pages_are_refused(self):
+        for client in (lambda: self.as_client(self.LAPTOP), self.as_local):
+            client()
+            for path in ("/v1/health", "/v1/jobs"):
+                status, _ = protocol.call("GET", path, headers={"Origin": "https://evil.example"})
+                self.assertEqual(status, 403)
+
+    def test_an_unused_upload_expires(self):
+        upload = cli.send_audio(self.audio)
+        run = Path(self.tmp.name) / "run"
+        self.assertEqual(len(list(run.glob("job-up-*"))), 1)
+        self.service.uploads[upload].created -= service.UPLOAD_EXPIRY_S + 1
+        with self.service.cond:
+            self.service._housekeeping()
+        self.assertEqual(self.service.uploads, {})
+        self.assertEqual(list(run.glob("job-*")), [])
+
+
+class Addresses(unittest.TestCase):
+    def test_addresses(self):
+        parse = protocol.parse_address
+        self.assertEqual(parse("unix:/run/s.sock"), ("unix", Path("/run/s.sock")))
+        self.assertEqual(parse("/run/s.sock"), ("unix", Path("/run/s.sock")))
+        self.assertEqual(parse("http://100.64.0.1:8765/"), ("tcp", ("100.64.0.1", 8765)))
+        self.assertEqual(parse("[::1]:8765"), ("tcp", ("::1", 8765)))
+        self.assertEqual(parse(":8765"), ("tcp", ("127.0.0.1", 8765)))
+        with self.assertRaises(ValueError):
+            parse("somehost")
+
+    def test_a_tokens_file_others_can_read_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "tokens"
+            f.write_text(f"# clients\nlaptop {'x' * 40}\n")
+            f.chmod(0o644)
+            with self.assertRaises(SystemExit):
+                protocol.read_tokens(f)
+            f.chmod(0o600)
+            self.assertEqual(protocol.read_tokens(f), {"x" * 40: "laptop"})
+            f.write_text("laptop short\n")
+            with self.assertRaises(SystemExit):
+                protocol.read_tokens(f)
 
 
 class Translation(unittest.TestCase):

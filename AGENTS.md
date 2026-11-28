@@ -1,8 +1,9 @@
 # scribe
 
 Local service that transcribes meetings, calls and voice messages telling speakers apart,
-writes minutes and recognises known voices, **all on this machine**: the audio is client
-conversations and never leaves it. Tuned for Spanish; other languages via `--language`.
+writes minutes and recognises known voices, **all on your own hardware**: the audio is client
+conversations and never leaves your machines (the service can serve others on your private
+network: README, "From other machines"). Tuned for Spanish; other languages via `--language`.
 
 ## Architecture
 
@@ -10,20 +11,23 @@ A **stateless service** in front of the GPU and **clients** that decide where ev
 kept.
 
 ```
-client (you or an agent, from any folder)            service (one process, one queue)
+client (you or an agent, from any folder or machine)   service (one process, one queue)
   cli.py: standard library only                        service.py → core.py, correction.py
-  inputs: audio paths, options             ──────►     reads the paths, computes, returns
-  writes: ./output, ./voices, shared       ◄──────     only writes temporary WAVs
+  uploads the audio with each job          ──────►     computes on its copy, returns
+  writes: ./output, ./voices, shared       ◄──────     only writes temporaries (uploads, WAVs)
 ```
 
 - `core.py`: audio → diarization → voice prints → ASR. Computes and returns; stores nothing.
-- `service.py`: daemon on a Unix socket (`$XDG_RUNTIME_DIR/scribe/service.sock`, 0600).
-  One job at a time; `transcribe` jobs queued together go in one batch. A running job can be
-  cancelled: the stages call `check_cancelled()` between steps (each audio, Canary window,
-  LLM block) and the DiCoW subprocess is killed with its process group (also when the
-  service stops). Temporaries next to the socket (in memory), deleted when each job ends and
-  at start/stop. Frees the GPU after
-  5 min idle and exits after 30. Protocol in `protocol.py`.
+- `service.py`: daemon speaking HTTP (`protocol.py`) on a Unix socket
+  (`$XDG_RUNTIME_DIR/scribe/service.sock`, 0600) and, with `--listen`/`SCRIBE_LISTEN`, on TCP
+  with one token per client (`SCRIBE_TOKENS`); each token sees only its own jobs, the Unix
+  socket ("local") sees all. It also takes the sockets systemd passes (socket activation).
+  One job at a time; `transcribe` jobs queued together go in one batch, whoever sent them. A
+  running job can be cancelled: the stages call `check_cancelled()` between steps (each
+  audio, Canary window, LLM block) and the DiCoW subprocess is killed with its process group
+  (also when the service stops). Temporaries (uploads, WAVs) next to the socket (in memory),
+  deleted when each job ends, unused uploads after 10 min, and at start/stop. Frees the GPU
+  after 5 min idle and exits after 30.
 - `cli.py`: client, a single `scribe` command with subcommands. Starts the service if it
   is not running (`scripts/service.sh`, as the transient systemd user unit
   `scribe`: logs in the journal). Progress goes to stderr; stdout carries only
@@ -202,7 +206,9 @@ stateless service, voices scoped per project — but each piece exists elsewhere
 - **Never** upload audio, transcripts or voice prints to the repo (`.gitignore`) or to
   external services.
 - Leave no copies of audio outside the output folder. The service only creates temporary
-  WAVs in `$XDG_RUNTIME_DIR` and deletes them.
+  copies (uploads, WAVs) in `$XDG_RUNTIME_DIR` and deletes them.
+- The service never takes a path from a client: audio arrives as an upload, and `ref` is
+  only echoed back. No endpoint may read or write the client's files.
 - **Agents do not read the content of transcripts** (`output/`) unless the user explicitly
   allows it for specific recordings: putting it in the context of a cloud model breaks the
   "all local" promise. To verify, `--json` (metadata without text) and statistics. Nor do

@@ -10,10 +10,11 @@ speakers apart, writes minutes and recognises known voices. Tuned for Spanish.
 - **Correction and minutes**: a local LLM through [Ollama](https://ollama.com).
 - **Names**: local voice prints (TitaNet).
 
-A daemon acts as a single queue in front of the GPU and **stores nothing**: it receives
-audio paths and returns the result. The `scribe` command is a light client that writes
-into the folder it is called from, so each client or project has its own `output/`, voices
-and glossary.
+A daemon acts as a single queue in front of the GPU and **stores nothing**: it receives the
+audio with each job and returns the result. The `scribe` command is a light client that
+writes into the folder it is called from, so each client or project has its own `output/`,
+voices and glossary. Client and daemon speak HTTP over a Unix socket, or over the network
+when the daemon serves [other machines](#from-other-machines).
 
 ## Requirements
 
@@ -170,6 +171,40 @@ scribe voices delete Ana [--shared]      # e.g. when consent is withdrawn
 A project only compares against the shared voices it has linked and those marked `always`.
 In fish, when naming or linking, Tab proposes candidates ordered by voice similarity and by
 the attendee lists.
+
+## From other machines
+
+The machine with the GPU (or a VM it is passed to) can serve the rest of your network: the
+same HTTP API as on the local socket, on a TCP port, and every request needs a token. The
+processing stays on your own hardware; what changes is that the audio travels from the
+client to that machine, so keep the port on a private network (Tailscale, a LAN you trust)
+or behind a proxy with TLS: the service itself does not encrypt.
+
+On the server, one token per client in a file only you can read:
+
+```sh
+mkdir -p ~/.config/scribe && cd ~/.config/scribe
+printf 'laptop %s\n' "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" >> tokens
+chmod 600 tokens
+SCRIBE_TOKENS=~/.config/scribe/tokens scribe serve --listen 100.64.0.1:8765
+```
+
+(`SCRIBE_LISTEN` and `SCRIBE_TOKENS` can go in `.env.local` instead, for the service that
+starts on demand.) On each client, the address and its token:
+
+```sh
+export SCRIBE_HOST=100.64.0.1:8765
+echo "<laptop's token>" > ~/.config/scribe/token && chmod 600 ~/.config/scribe/token
+scribe run meeting.m4a          # uploads the audio, writes ./output here, as always
+```
+
+Each token sees and cancels only its own jobs; on the server, `scribe queue` shows all of
+them and whose they are. Voices and transcripts stay on each client, as with the local
+service. Requests from web browsers (with an `Origin` header) are refused, so a web page
+cannot drive the service even from the same machine. Without a token, `/v1/health` is the
+only thing that answers.
+
+The API, for other clients (`curl`, scripts): see `src/scribe/protocol.py`.
 
 ## Checks
 
