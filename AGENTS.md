@@ -247,6 +247,15 @@ stateless service, voices scoped per project — but each piece exists elsewhere
   only inside the repo.
 - VRAM: ~12 GB free for a meeting (checked at the start of each batch). If Ollama has a
   model pinned: `ollama-ctl pin off`.
+- Installed with Nix (`flake.nix` → `packages.scribe`): the command plus
+  `libexec/scribe-service` (`nix/scribe-service.sh`), which brings Python, uv, ffmpeg and the
+  wheels' libraries; uv installs the heavy packages from the shipped locks into
+  `~/.local/share/scribe/{env,dicow-env}`, re-synced when Python or `uv.lock` change
+  (`scribe setup` does it upfront). No code may assume the checkout: `SCRIBE_SERVICE_CMD` and
+  `SCRIBE_DICOW_PROJECT`/`SCRIBE_DICOW_ENV` default to it.
+- Where the installed service runs (tn-verde), its socket is the default one: develop
+  against another with `SCRIBE_SOCKET=$XDG_RUNTIME_DIR/scribe-dev/service.sock` in
+  `.env.local`.
 
 ## Quality
 
