@@ -36,6 +36,9 @@ client (you or an agent, from any folder or machine)   service (one process, one
   service) or metadata of the written files (`--meta-only`).
 - `voices.py`: voice-print libraries (standard library only). `render.py`: Markdown.
 - `correction.py`: LLM stage (Ollama). The service runs it, since it competes for the VRAM.
+- `sources.py`: links (yt-dlp, `--ignore-config`, the link after `--`) and `--captions`
+  (the site's subtitles, or a text track in the file, parsed from WebVTT into one-speaker
+  turns), client-side.
 
 Everything durable belongs to the caller:
 
@@ -143,8 +146,11 @@ when adding one that is used often.
 
 - `scribe note AUDIO…` / `scribe meeting AUDIO… [--asr dicow|canary] [--attendees "A, B"]`,
   both with `[-o DIR|-] [-f text|md|json] [--meta-only] [-l auto|CODE] [-c] [-t LANG] [-m]
-  [-s] [--no-voices] [--no-wait]`. The command is the profile. `-` as AUDIO reads stdin
-  (spooled to a private temporary file, deleted after the upload). `-o -`: the most finished
+  [-s] [--captions] [--no-voices] [--no-wait]`. The command is the profile. `-` as AUDIO
+  reads stdin (spooled to a private temporary file, deleted after the upload). AUDIO can
+  also be an `http(s)://` link: fetched into a private temporary folder and deleted after
+  the upload; to stdout the service gets neither the link nor the title, to files the stem
+  is the title and the JSON keeps the link. `-o -`: the most finished
   result (summary and/or minutes > translation > correction > transcript) to stdout, the LLM
   stage in memory, nothing written; the service gets `audio.<ext>` as the name. `note`
   defaults to `-o -`, `meeting` to `./output`.
