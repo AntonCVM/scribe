@@ -432,10 +432,16 @@ def llm_options(ap):
         "--translate",
         metavar="LANG",
         type=language_code,
-        help="translate the transcript into LANG (en, fr, pt-BR…) → <name>.LANG.md; the "
-        "minutes are then written in LANG",
+        help="translate the transcript into LANG (en, fr, pt-BR…; with -o DIR, <name>.LANG.md); "
+        "the minutes are then written in LANG",
     )
-    ap.add_argument("-m", "--minutes", action="store_true", help="write the minutes (local LLM)")
+    ap.add_argument(
+        "-m",
+        "--minutes",
+        action="store_true",
+        help="summarise it as minutes (local LLM): participants, summary, topics, decisions, "
+        "tasks, figures, open questions",
+    )
     ap.add_argument("--llm", help="Ollama model for the LLM stage (default: qwen3.8 q6)")
     ap.add_argument(
         "-g",
