@@ -270,7 +270,10 @@ class Service:
                     for j in batch
                     for a in j.params["audios"]
                 ]
-                done = iter(core.process_batch(items, tmp))
+                done = iter(
+                    {**r, "ephemeral": it["ephemeral"]}  # so `collect` knows not to save it
+                    for r, it in zip(core.process_batch(items, tmp), items, strict=True)
+                )
                 return [{"audios": [next(done) for _ in j.params["audios"]]} for j in batch]
             (job,) = batch
             if job.type == "prints":

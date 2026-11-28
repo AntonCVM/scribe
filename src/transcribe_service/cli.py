@@ -422,8 +422,13 @@ def cmd_run(ap, args):
         if m.get("state") in ("queued", "running"):
             raise SystemExit(f"Job {args.collect} is still {m['state']}.")
         result = _final(m, args.collect)
-        if not args.no_save:
-            to_files = to_files or any(r.get("profile") == "meeting" for r in result["audios"])
+        # What the job was submitted as decides, not this command's defaults: a --no-save job
+        # stays without files, and a note is not saved as a meeting.
+        if any(r.get("ephemeral") for r in result["audios"]):
+            args.no_save = True
+        to_files = not args.no_save and (
+            args.out is not None or any(r.get("profile") == "meeting" for r in result["audios"])
+        )
     else:
         params = {
             "audios": [str(a.resolve()) for a in args.audios],

@@ -131,6 +131,15 @@ class WithService(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_cli("run", "meeting.m4a", "--no-save", "--minutes")
 
+    def test_collecting_a_no_save_job_or_a_note_writes_nothing(self):
+        self.start_worker()
+        for flag in ("--no-save", "--profile=note"):
+            out, _ = self.run_cli("run", "meeting.m4a", flag, "--no-wait")
+            self.wait_state(out.strip(), "done")
+            out, _ = self.run_cli("run", "--collect", out.strip())
+            self.assertIn("hola qué tal", out)  # to stdout
+            self.assertFalse((self.project / "output").exists())
+
     def test_automatic_voices_naming_and_propagation(self):
         self.start_worker()
         self.run_cli("voices", "auto", "on")
