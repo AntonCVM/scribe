@@ -4,7 +4,8 @@ The service (`service.py`) computes and returns; here the caller's folder conven
 applied and the files are written:
 
 - `./output/` (or `-o DIR`): `<name>.json`, `.md`, `.corrected.md`, `.<lang>.md`
-  (translation), `.minutes.md`. With `-o -`, none of it: the result goes to stdout.
+  (translation), `.minutes.md`, `.summary.md`. With `-o -`, none of it: the result goes to
+  stdout.
 - `./voices/library.json` (or `--voices`): this project's voices.
 - `~/.local/share/scribe/voices/`: voices shared between projects.
 - `./glossary.txt`, if present: this project's reviewed glossary.
@@ -20,7 +21,7 @@ audio is uploaded with the job: the service never reads the client's disk.
     scribe note AUDIO…        a voice message: one voice, the text to stdout
     scribe meeting AUDIO…     a conversation: who said what, into ./output
     scribe refine JSON…       LLM stage on saved transcripts: correction, translation,
-                                  minutes
+                                  minutes, summary
     scribe label JSON a=B…    name the speakers of a recording
     scribe voices …           saved voices: list, name, link, promote…
     scribe queue | collect ID | cancel ID
@@ -244,17 +245,22 @@ def write_markdowns(j, d):
         j.with_name(f"{j.stem}.{lang}.md").write_text(render.to_markdown(j.stem, turns, names, ids))
 
 
-def relabel_minutes(j, d, before):
-    """Replace the old labels in the minutes ("Speaker 2", "voice_a3f9c1") with the new ones."""
-    minutes = j.with_name(f"{j.stem}.minutes.md")
-    if not minutes.exists():
-        return
-    text = minutes.read_text()
+SYNTHESES = ("minutes", "summary")  # what the LLM writes from a transcript: <name>.<kind>.md
+
+
+def relabel_syntheses(j, d, before):
+    """Replace the old labels in the minutes and the summary ("Speaker 2", "voice_a3f9c1")
+    with the new ones."""
     after = _labels(d)
-    for h, old in before.items():
-        if after.get(h, old) != old:
-            text = re.sub(rf"\b{re.escape(old)}\b", after[h], text)
-    minutes.write_text(text)
+    for kind in SYNTHESES:
+        f = j.with_name(f"{j.stem}.{kind}.md")
+        if not f.exists():
+            continue
+        text = f.read_text()
+        for h, old in before.items():
+            if after.get(h, old) != old:
+                text = re.sub(rf"\b{re.escape(old)}\b", after[h], text)
+        f.write_text(text)
 
 
 def propagate(libs, mapping, sources, skip=None):
@@ -277,7 +283,7 @@ def propagate(libs, mapping, sources, skip=None):
         if changed:
             save_json(j, d)
             write_markdowns(j, d)
-            relabel_minutes(j, d, before)
+            relabel_syntheses(j, d, before)
             touched += 1
     return touched
 
@@ -340,13 +346,15 @@ def metadata(j, d):
 # --- LLM stage -------------------------------------------------------------------------------
 
 
-def llm_stage(stems, docs, args, correct, minutes, ephemeral=False):
-    """Shared glossary → correction → translation → minutes for a batch of transcripts, in a
-    single job (one LLM load). `docs` (dicts shaped like a saved JSON) get `corrected_turns`,
-    `glossary` and `translations` in place; translation and minutes start from the correction
-    if there is one. Returns (the proposed glossary, or None if a reviewed one was used; the
-    minutes of each doc as Markdown, or None). `ephemeral`: the service is not told the
-    names (it logs its progress per file)."""
+def llm_stage(stems, docs, args, ephemeral=False):
+    """Shared glossary → correction → translation → minutes and summary for a batch of
+    transcripts, as `args` asks, in a single job (one LLM load). `docs` (dicts shaped like a
+    saved JSON) get `corrected_turns`, `glossary` and `translations` in place; translation,
+    minutes and summary start from the correction if there is one. Returns (the proposed
+    glossary, or None if a reviewed one was used; per doc, {"minutes"|"summary": Markdown
+    without its title} plus "lang", the language they are written in). `ephemeral`: the
+    service is not told the names (it logs its progress per file)."""
+    correct = args.correct
     target = args.translate
     seed = [s.strip() for s in (args.glossary or "").split(",") if s.strip()]
     reviewed = args.glossary_file
@@ -355,7 +363,7 @@ def llm_stage(stems, docs, args, correct, minutes, ephemeral=False):
         note("[glossary] using ./glossary.txt (reviewed), no automatic extraction")
     if reviewed:  # reviewed glossary: used as is
         seed += [s.strip() for s in reviewed.read_text().splitlines() if s.strip()]
-    if not correct and not reviewed:  # translation and minutes: the earlier correction's glossary
+    if not correct and not reviewed:  # the rest: the earlier correction's glossary
         for d in docs:
             seed += d.get("glossary") or []
         seed = list(dict.fromkeys(seed))
@@ -383,40 +391,48 @@ def llm_stage(stems, docs, args, correct, minutes, ephemeral=False):
             "auto": not reviewed,
             "correct": correct,
             "translate": target,
-            "minutes": minutes,
+            "minutes": args.minutes,
+            "summary": args.summary,
             "model": args.llm,
             "prompt_lang": prompt_lang,
         },
     )
-    title_lang = res.get("minutes_lang") or "en"
+    lang = res.get("minutes_lang") or "en"
     written = []
-    for k, s, d in zip(keys, stems, docs, strict=True):
+    for k, d in zip(keys, docs, strict=True):
         if correct:
             d["corrected_turns"] = res["corrected"][k]
             d["glossary"] = res["glossary"]
         if target:
             d.setdefault("translations", {})[target] = res["translated"][k]
-        m = res["minutes"].get(k)
-        written.append(f"{render.minutes_title(s, title_lang)}\n\n{m}\n" if m else None)
+        w = {kind: t for kind in SYNTHESES if (t := (res.get(kind) or {}).get(k))}
+        written.append({"lang": lang, **w})
     return (res["glossary"] if correct and not reviewed else None), written
 
 
-def refine_files(jsons, args, correct, minutes):
+def titled(kind, stem, w):
+    """The minutes or the summary of `w` (from `llm_stage`) as a Markdown document."""
+    title = render.minutes_title if kind == "minutes" else render.summary_title
+    return f"{title(stem, w['lang'])}\n\n{w[kind].strip()}\n"
+
+
+def refine_files(jsons, args):
     """The LLM stage on saved transcripts: `<name>.corrected.md`, `<name>.<lang>.md`,
-    `<name>.minutes.md`, and the proposed glossary next to them."""
+    `<name>.minutes.md`, `<name>.summary.md`, and the proposed glossary next to them."""
     data = [json.loads(j.read_text()) for j in jsons]
-    proposal, written = llm_stage([j.stem for j in jsons], data, args, correct, minutes)
-    for j, d, m in zip(jsons, data, written, strict=True):
+    proposal, written = llm_stage([j.stem for j in jsons], data, args)
+    for j, d, w in zip(jsons, data, written, strict=True):
         save_json(j, d)
         write_markdowns(j, d)
-        if correct:
+        if args.correct:
             note(f"[ok] {j.with_name(f'{j.stem}.corrected.md')}")
         if args.translate:
             note(f"[ok] {j.with_name(f'{j.stem}.{args.translate}.md')}")
-        if m:
-            md = j.with_name(f"{j.stem}.minutes.md")
-            md.write_text(m)
-            note(f"[ok] {md}")
+        for kind in SYNTHESES:
+            if kind in w:
+                md = j.with_name(f"{j.stem}.{kind}.md")
+                md.write_text(titled(kind, j.stem, w))
+                note(f"[ok] {md}")
     if proposal is not None:  # a proposal to review by hand and leave as ./glossary.txt
         g = jsons[0].with_name("glossary.txt")
         g.write_text("\n".join(proposal) + "\n")
@@ -433,14 +449,21 @@ def llm_options(ap):
         metavar="LANG",
         type=language_code,
         help="translate the transcript into LANG (en, fr, pt-BR…; with -o DIR, <name>.LANG.md); "
-        "the minutes are then written in LANG",
+        "the minutes and the summary are then written in LANG",
     )
     ap.add_argument(
         "-m",
         "--minutes",
         action="store_true",
-        help="summarise it as minutes (local LLM): participants, summary, topics, decisions, "
+        help="minutes of a meeting (local LLM): participants, summary, topics, decisions, "
         "tasks, figures, open questions",
+    )
+    ap.add_argument(
+        "-s",
+        "--summary",
+        action="store_true",
+        help="summarise it in a few lines of prose (local LLM): for a voice message, a talk, a "
+        "video",
     )
     ap.add_argument("--llm", help="Ollama model for the LLM stage (default: qwen3.8 q6)")
     ap.add_argument(
@@ -458,7 +481,7 @@ def llm_options(ap):
         "--prompt-lang",
         choices=["es", "en"],
         help="language of the LLM prompts: es (tuned for Spanish) or en (language-neutral, "
-        "minutes in English). Default: es for Spanish audio, en otherwise",
+        "minutes and summary in English). Default: es for Spanish audio, en otherwise",
     )
 
 
@@ -504,13 +527,17 @@ def plain_doc(r, names=None, voices_=None):
     }
 
 
-def render_doc(stem, d, minutes, fmt, target):
-    """The most finished thing there is for one recording: the minutes, else the translation,
-    else the correction, else the transcript."""
+def render_doc(stem, d, w, fmt, target):
+    """The most finished thing there is for one recording: the summary and/or the minutes
+    (`w`, from `llm_stage`), else the translation, else the correction, else the transcript."""
+    w = w or {}
     if fmt == "json":
-        return json.dumps({**d, "minutes": minutes} if minutes else d, ensure_ascii=False)
-    if minutes:
-        return minutes.rstrip("\n")
+        return json.dumps({**d, **{k: w[k] for k in SYNTHESES if k in w}}, ensure_ascii=False)
+    if syntheses := [k for k in SYNTHESES[::-1] if k in w]:  # the summary first
+        # plain text: a summary on its own needs no title
+        if fmt == "text" and syntheses == ["summary"]:
+            return w["summary"].strip()
+        return "\n\n".join(titled(k, stem, w).rstrip("\n") for k in syntheses)
     turns = (d.get("translations") or {}).get(target) or d.get("corrected_turns") or d["turns"]
     if fmt == "md":
         return render.to_markdown(stem, turns, d["names"], d["voices"]).rstrip("\n")
@@ -534,12 +561,12 @@ def to_stdout(results, display, args, libs, read_only, llm):
             names = voices.recognize(read_only, libs.shared, r["prints"], "")["names"]
         stems.append(Path(shown).stem)
         docs.append(plain_doc({**r, "audio": shown}, names))
-    minutes = [None] * len(docs)
+    written = [None] * len(docs)
     if docs and llm:
-        _, minutes = llm_stage(stems, docs, args, args.correct, args.minutes, ephemeral=True)
+        _, written = llm_stage(stems, docs, args, ephemeral=True)
     many = len(docs) > 1
-    for i, (s, d, m) in enumerate(zip(stems, docs, minutes, strict=True)):
-        text = render_doc(s, d, m, fmt, args.translate)
+    for i, (s, d, w) in enumerate(zip(stems, docs, written, strict=True)):
+        text = render_doc(s, d, w, fmt, args.translate)
         if fmt == "text" and many:
             text = f"==> {s} <==\n{text}"
         print(("\n" if i and fmt != "json" else "") + text, flush=True)
@@ -567,7 +594,7 @@ def to_files(results, out, args, libs, llm):
             note(f"[voices] {expired} unnamed voices expired and deleted")
         libs.save()
     if jsons and llm:
-        refine_files(jsons, args, args.correct, args.minutes)
+        refine_files(jsons, args)
     if args.meta_only:
         print(json.dumps({"files": metas, "failed": failures}, ensure_ascii=False, indent=1))
     return failures
@@ -584,7 +611,7 @@ def cmd_transcribe(ap, args):
     out = args.out or (STDIN if args.profile == "note" else "output")
     stdout = out == STDIN
     check_output_options(ap, args, stdout)
-    llm = args.correct or args.minutes or args.translate
+    llm = args.correct or args.minutes or args.summary or args.translate
     if args.no_wait and llm:
         ap.error("--no-wait does not chain the LLM stage: use `scribe refine` afterwards")
     if args.audios.count(STDIN) > 1:
@@ -653,7 +680,7 @@ def cmd_collect(ap, args):
     out = args.out or (STDIN if ephemeral else "output")
     stdout = out == STDIN
     check_output_options(ap, args, stdout)
-    args.correct = args.minutes = args.translate = None
+    args.correct = args.minutes = args.summary = args.translate = None
     libs = Libraries(args.voices)
     if stdout:
         read_only = {**libs.local, "auto": False}
@@ -666,12 +693,15 @@ def cmd_collect(ap, args):
 
 
 def cmd_refine(ap, args):
-    if not (args.correct or args.minutes or args.translate):
-        ap.error("nothing to do: pass -c/--correct, -t/--translate LANG and/or -m/--minutes")
+    if not (args.correct or args.minutes or args.summary or args.translate):
+        ap.error(
+            "nothing to do: pass -c/--correct, -t/--translate LANG, -m/--minutes and/or "
+            "-s/--summary"
+        )
     for j in args.jsons:
         if not j.is_file():
             ap.error(f"the transcript does not exist: {j}")
-    refine_files(args.jsons, args, args.correct, args.minutes)
+    refine_files(args.jsons, args)
 
 
 def cmd_cancel(ap, args):
@@ -784,7 +814,7 @@ def cmd_label(ap, args):
 
     save_json(j, d)
     write_markdowns(j, d)
-    relabel_minutes(j, d, before)
+    relabel_syntheses(j, d, before)
     note(f"[ok] names applied in {j.stem}")
 
 
@@ -962,7 +992,8 @@ def _output_options(ap, default):
         choices=["text", "md", "json"],
         help="with -o -: text (default for a note), md (default for a meeting: speakers and "
         "times) or json (the whole result, one line per audio). What comes out is the most "
-        "finished thing asked for: minutes, else translation, else correction, else transcript",
+        "finished thing asked for: summary and/or minutes, else translation, else correction, "
+        "else transcript",
     )
     ap.add_argument(
         "--meta-only",
@@ -1021,7 +1052,7 @@ def build_parser():
         "transcribe a voice message: one voice, fast, the text to stdout",
         "Transcribe audio where one person speaks (a voice message, a dictation): no "
         "speaker separation, and the model stays loaded for the next one. The text goes to "
-        "standard output and nothing is saved, unless -o DIR.",
+        "standard output and nothing is saved, unless -o DIR. -s summarises it.",
         "-",
     )
     _transcribe_parser(
@@ -1030,15 +1061,16 @@ def build_parser():
         "transcribe a conversation: who said what (meetings, calls, interviews)",
         "Transcribe audio with several speakers, telling them apart and recognising known "
         "voices. Writes <name>.json and <name>.md into ./output (or -o DIR; -o - for "
-        "standard output), and with -c/-t/-m the correction, translation and minutes.",
+        "standard output), and with -c/-t/-m/-s the correction, translation, minutes and summary.",
         "./output",
     )
 
     p = sub.add_parser(
         "refine",
-        help="LLM stage on saved transcripts: correction, translation, minutes",
+        help="LLM stage on saved transcripts: correction, translation, minutes, summary",
         description="Run the local LLM on transcripts already saved by `meeting` (or `note "
-        "-o DIR`). Translation and minutes start from the earlier correction if there is one.",
+        "-o DIR`). Translation, minutes and summary start from the earlier correction if there "
+        "is one.",
     )
     p.add_argument("jsons", type=Path, nargs="+", metavar="JSON", help="output/<name>.json")
     llm_options(p)

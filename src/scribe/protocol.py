@@ -32,7 +32,7 @@ Delivering a result deletes it. Errors: an HTTP status and {"error": reason}.
 
 Job types: `transcribe` {audios: [{upload, ref}], profile, asr, language, prints, ephemeral},
 `prints` {upload, segments, speakers} and `llm` {files, seed, auto, correct, translate,
-minutes, model, prompt_lang}. An upload belongs to whoever sent it, serves one job and is
+minutes, summary, model, prompt_lang}. An upload belongs to whoever sent it, serves one job and is
 deleted when that job ends (or after 10 minutes unused). `ref` is the client's name for the
 audio: returned as each result's `audio`, never opened.
 

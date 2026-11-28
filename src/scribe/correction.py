@@ -1,4 +1,4 @@
-"""Conservative correction of the transcript, and minutes, with a local LLM (Ollama).
+"""Conservative correction of the transcript, minutes and summaries, with a local LLM (Ollama).
 
 Correction only fixes obvious recognition errors and punctuation; it never changes speakers,
 times or the number of turns. Every change is filtered word by word (`apply_with_filter`):
@@ -10,8 +10,11 @@ it: it cannot go through the word filter, so the corrected original is kept next
 
 The prompts exist in Spanish (default, tuned for Spanish from Spain) and in English, which
 is language-neutral. Correction and glossary follow the language of the transcript
-(`prompt_lang`); translation and minutes follow the language they write in: Spanish prompts
-for Spanish, the English ones (with `{language}` filled in) for any other.
+(`prompt_lang`); translation, minutes and summary follow the language they write in: Spanish
+prompts for Spanish, the English ones (with `{language}` filled in) for any other.
+
+Minutes and summary come from the same material: the transcript itself when it fits in one
+fragment (summary only), otherwise notes taken fragment by fragment, then one synthesis.
 """
 
 import difflib
@@ -94,6 +97,20 @@ plazo, "sin asignar" / "—".
 
 Reglas: solo información presente en las notas; nada inventado ni supuesto. Mantén las horas de
 referencia. Si una sección queda vacía, escribe "Nada destacable".
+""",
+        "summary": """\
+Resumes en español de España una grabación transcrita automáticamente (puede tener errores de
+reconocimiento): una nota de voz, una charla, una entrevista, un vídeo o una conversación.
+Recibes la transcripción ("[hh:mm:ss] Hablante: texto") o, si era larga, notas tomadas por
+fragmentos.
+
+Escribe un resumen en prosa, sin encabezados ni listas: la idea principal primero y después lo
+importante (datos concretos, conclusiones, lo que se pide o se propone). Ajusta la longitud a la
+grabación: una o dos frases para un mensaje breve, como mucho tres párrafos cortos para una
+grabación larga. Si hablan varias personas, di quién sostiene qué con su etiqueta tal cual
+(p. ej. "Speaker 2"); si habla una sola, no la menciones.
+
+Reglas: solo lo que está en el texto; nada inventado ni supuesto. Sin horas de referencia.
 """,
         "translate": """\
 Traduces al español de España transcripciones automáticas de reuniones (pueden tener errores
@@ -180,6 +197,20 @@ unknown, "unassigned" / "—".
 
 Rules: only information present in the notes; nothing invented or assumed. Keep the reference
 times. If a section is empty, write "Nothing notable".
+""",
+        "summary": """\
+You summarise an automatically transcribed recording (it may contain recognition errors): a
+voice message, a talk, an interview, a video or a conversation. Write in {language}. You
+receive the transcript ("[hh:mm:ss] Speaker: text") or, if it was long, notes taken fragment
+by fragment.
+
+Write a summary in prose, with no headings or lists: the main point first, then what matters
+(concrete data, conclusions, what is asked for or proposed). Fit the length to the recording:
+one or two sentences for a short message, at most three short paragraphs for a long one. If
+several people speak, say who holds what with their label as given (e.g. "Speaker 2"); if only
+one does, do not mention them.
+
+Rules: only what is in the text; nothing invented or assumed. No reference times.
 """,
         "translate": """\
 You translate automatic transcripts of meetings (they may contain recognition errors) into
@@ -478,43 +509,65 @@ def translate(turns_by_file, target, model=None, glossary=()):
     return result
 
 
+def _fragments(lines, max_words):
+    fragments, current, n = [], [], 0
+    for line in lines:
+        current.append(line)
+        n += len(line.split())
+        if n >= max_words:
+            fragments.append(current)
+            current, n = [], 0
+    if current:
+        fragments.append(current)
+    return fragments
+
+
+def _synthesise(kind, lines_by_file, model, glossary, lang, max_words, direct):
+    """`kind` ("minutes" or "summary") per file, written in `lang`: notes per fragment and a
+    final synthesis; with `direct`, a transcript that fits in one fragment goes straight to
+    the synthesis. Returns {file: markdown}."""
+    host = ollama_host()
+    model = model or DEFAULT_LLM
+    prompts = prompts_for(lang)
+    extra = _terms_line(glossary, prompts)
+    written = {}
+    for file, lines in lines_by_file.items():
+        t0 = time.time()
+        fragments = _fragments(lines, max_words)
+        if direct and len(fragments) <= 1:
+            material = "\n".join(lines)
+        else:
+            notes = []
+            for k, frag in enumerate(fragments, 1):
+                check_cancelled()
+                try:
+                    notes.append(
+                        f"### {prompts['chunk']} {k}\n"
+                        + _chat_text(host, model, prompts["notes"] + extra, "\n".join(frag))
+                    )
+                except (OSError, KeyError, ValueError) as e:
+                    print(f"[llm] {file}: notes for fragment {k} failed ({e})")
+            material = "\n\n".join(notes)
+        check_cancelled()
+        try:
+            written[file] = _chat_text(host, model, prompts[kind] + extra, material)
+        except (OSError, KeyError, ValueError) as e:
+            print(f"[llm] {file}: {kind} failed ({e})")
+            continue
+        print(f"[llm] {file}: {kind} ({len(fragments)} fragments), {time.time() - t0:.0f} s")
+    return written
+
+
 def write_minutes(lines_by_file, model=None, glossary=(), lang="es", max_words=3000):
     """Minutes per meeting, written in `lang`: notes per fragment and a final synthesis.
 
     `lines_by_file`: {file: ["[hh:mm:ss] Speaker N: text", ...]}.
     Returns {file: markdown}.
     """
-    host = ollama_host()
-    model = model or DEFAULT_LLM
-    prompts = prompts_for(lang)
-    extra = _terms_line(glossary, prompts)
-    minutes = {}
-    for file, lines in lines_by_file.items():
-        t0 = time.time()
-        fragments, current, n = [], [], 0
-        for line in lines:
-            current.append(line)
-            n += len(line.split())
-            if n >= max_words:
-                fragments.append(current)
-                current, n = [], 0
-        if current:
-            fragments.append(current)
-        notes = []
-        for k, frag in enumerate(fragments, 1):
-            check_cancelled()
-            try:
-                notes.append(
-                    f"### {prompts['chunk']} {k}\n"
-                    + _chat_text(host, model, prompts["notes"] + extra, "\n".join(frag))
-                )
-            except (OSError, KeyError, ValueError) as e:
-                print(f"[llm] {file}: notes for fragment {k} failed ({e})")
-        check_cancelled()
-        try:
-            minutes[file] = _chat_text(host, model, prompts["minutes"] + extra, "\n\n".join(notes))
-        except (OSError, KeyError, ValueError) as e:
-            print(f"[llm] {file}: minutes failed ({e})")
-            continue
-        print(f"[llm] {file}: minutes ({len(fragments)} fragments), {time.time() - t0:.0f} s")
-    return minutes
+    return _synthesise("minutes", lines_by_file, model, glossary, lang, max_words, direct=False)
+
+
+def write_summary(lines_by_file, model=None, glossary=(), lang="es", max_words=3000):
+    """A prose summary per recording, written in `lang`: from the transcript itself if it
+    fits in one fragment, otherwise from notes per fragment. Same shapes as `write_minutes`."""
+    return _synthesise("summary", lines_by_file, model, glossary, lang, max_words, direct=True)

@@ -21,7 +21,7 @@ end
 complete -c scribe -f
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a note -d "A voice message: the text to stdout"
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a meeting -d "A conversation: who said what"
-complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a refine -d "LLM stage: correction, translation, minutes"
+complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a refine -d "LLM stage: correction, translation, minutes, summary"
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a label -d "Name the speakers of a recording"
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a voices -d "Saved voices"
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a queue -d "What the service is doing"
@@ -40,7 +40,8 @@ complete -c scribe -n "__fish_seen_subcommand_from note meeting" -s l -l languag
 complete -c scribe -n "__fish_seen_subcommand_from meeting" -l asr -x -a "dicow canary" -d "ASR model"
 complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s c -l correct -d "Correct with the local LLM"
 complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s t -l translate -x -a "en es fr de it pt ca gl eu nl" -d "Translate into"
-complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s m -l minutes -d "Write the minutes"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s m -l minutes -d "Minutes of a meeting"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s s -l summary -d "Summary in a few lines"
 complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -l llm -x -d "Ollama model"
 complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -l prompt-lang -x -a "es en" -d "Language of the LLM prompts"
 complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s g -l glossary -x -d "Glossary seed"

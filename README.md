@@ -71,7 +71,8 @@ scribe meeting -cm meeting1.m4a      # several: who said what, into ./output (+ 
 ```
 
 Short and long options are the same thing (`-c` = `--correct`, `-m` = `--minutes`,
-`-t LANG` = `--translate LANG`, `-l` = `--language`, `-o` = `--out`, `-f` = `--format`).
+`-s` = `--summary`, `-t LANG` = `--translate LANG`, `-l` = `--language`, `-o` = `--out`,
+`-f` = `--format`).
 Several recordings in one command are processed stage by stage: each model is loaded once.
 
 ### Meetings, calls, interviews
@@ -85,6 +86,7 @@ From the client's or project's folder, `scribe meeting` writes for each recordin
 | `meeting1.corrected.md` | The same, corrected by the LLM (`-c`) |
 | `meeting1.en.md` | Translation into that language (`-t en`) |
 | `meeting1.minutes.md` | Minutes: participants, summary, decisions, tasks… (`-m`) |
+| `meeting1.summary.md` | A summary in a few lines of prose (`-s`) |
 | `meeting1.json` | Data to reprocess (segments, turns, names…) |
 | `glossary.txt` | Glossary shared by the batch, proposed by the LLM |
 
@@ -97,6 +99,7 @@ The DiCoW stage uses its own environment (`dicow/`), which uv prepares the first
 scribe note message.opus             # the text
 scribe note *.opus | wl-copy         # several, to the clipboard
 scribe note -c message.opus          # corrected by the LLM
+scribe note -s message.opus          # summarised in a line or two
 scribe note message.opus -o notes    # saved as notes/message.{json,md} instead
 ```
 
@@ -111,11 +114,12 @@ from standard input:
 yt-dlp -qf bestaudio -o - URL | scribe meeting - -o - > interview.md
 scribe meeting talk.m4a -o - -t es           # an English talk, translated
 scribe meeting call.m4a -o - -cm             # only the minutes come out
+yt-dlp -qf bestaudio -o - URL | scribe meeting - -o - -s   # what a video says, in a paragraph
 scribe note message.opus -f json | jq .      # the whole result, one JSON line per audio
 ```
 
-What comes out is the most finished thing asked for: the minutes, else the translation, else
-the correction, else the transcript. `-f text` (a note's default) is plain text, `md` (a
+What comes out is the most finished thing asked for: the summary and/or the minutes (the
+summary first), else the translation, else the correction, else the transcript. `-f text` (a note's default) is plain text, `md` (a
 meeting's) has speakers and times, `json` everything.
 
 To stdout **nothing is left behind**: no file, no voice saved, and the service is not even
@@ -143,8 +147,8 @@ scribe refine output/call.json -t fr          # later, from the earlier correcti
 ```
 
 `-t LANG` adds `call.LANG.md`, same speakers and times, translated turn by turn after the
-correction (the corrected original stays next to it to check against). The minutes are then
-written from the translation, in that language.
+correction (the corrected original stays next to it to check against). The minutes and the
+summary are then written from the translation, in that language.
 
 ### For agents and scripts
 
@@ -170,6 +174,7 @@ it as `./glossary.txt` in the client's folder: from then on only that one is use
 scribe refine output/*.json -cm      # corrects and writes minutes
 scribe refine output/*.json -m       # only the minutes (from the correction, if there is one)
 scribe refine output/*.json -t en    # only the translation
+scribe refine output/*.json -s       # a summary of each
 ```
 
 ### Voices

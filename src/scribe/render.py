@@ -1,6 +1,7 @@
 """From turns to readable text: speaker labels and Markdown. Standard library only."""
 
-# Title of the minutes in the language they are written in; any other, in English.
+# Titles of the minutes and the summary in the language they are written in; any other,
+# in English.
 MINUTES_TITLE = {
     "es": "Acta",
     "en": "Minutes",
@@ -16,8 +17,27 @@ MINUTES_TITLE = {
 }
 
 
+SUMMARY_TITLE = {
+    "es": "Resumen",
+    "en": "Summary",
+    "fr": "Résumé",
+    "de": "Zusammenfassung",
+    "it": "Riassunto",
+    "pt": "Resumo",
+    "pt-BR": "Resumo",
+    "ca": "Resum",
+    "gl": "Resumo",
+    "eu": "Laburpena",
+    "nl": "Samenvatting",
+}
+
+
 def minutes_title(name, lang):
     return f"# {MINUTES_TITLE.get(lang, 'Minutes')}: {name}"
+
+
+def summary_title(name, lang):
+    return f"# {SUMMARY_TITLE.get(lang, 'Summary')}: {name}"
 
 
 def hhmmss(seconds):

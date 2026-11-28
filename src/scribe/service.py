@@ -121,9 +121,11 @@ def validate(type_, p):
     elif type_ == "prints":
         upload(p.get("upload"))
     elif type_ == "llm":
-        if not p.get("files") or not (p.get("correct") or p.get("minutes") or p.get("translate")):
+        if not p.get("files") or not any(
+            p.get(k) for k in ("correct", "translate", "minutes", "summary")
+        ):
             raise ValueError(
-                "missing the files or what to do with them (correct, translate, minutes)"
+                "missing the files or what to do with them (correct, translate, minutes, summary)"
             )
         if p.get("prompt_lang", "es") not in correction.PROMPTS:
             raise ValueError(f"prompt_lang must be one of {', '.join(correction.PROMPTS)}")
@@ -388,7 +390,8 @@ class Service:
             return [self._llm(job.params)]
 
     def _llm(self, p):
-        """Shared glossary → correction → minutes, with a single load of the LLM (Ollama)."""
+        """Shared glossary → correction → translation → minutes and summary, with a single load
+        of the LLM (Ollama)."""
         core.release_models()  # the LLM needs the whole VRAM
         model, files, lang = p.get("model"), p["files"], p.get("prompt_lang") or "es"
         target = p.get("translate")
@@ -397,7 +400,8 @@ class Service:
             "corrected": {},
             "translated": {},
             "minutes": {},
-            # minutes in the translation's language; otherwise in the prompts' one
+            "summary": {},
+            # minutes and summary in the translation's language; otherwise in the prompts' one
             "minutes_lang": target or lang,
         }
         try:
@@ -413,12 +417,16 @@ class Service:
             if target:
                 res["translated"] = correction.translate(text, target, model, res["glossary"])
                 text = res["translated"]
+            lines = {
+                k: render.minutes_lines(text[k], f.get("names"), f.get("voices"))
+                for k, f in files.items()
+            }
             if p.get("minutes"):
-                lines = {
-                    k: render.minutes_lines(text[k], f.get("names"), f.get("voices"))
-                    for k, f in files.items()
-                }
                 res["minutes"] = correction.write_minutes(
+                    lines, model, res["glossary"], res["minutes_lang"]
+                )
+            if p.get("summary"):
+                res["summary"] = correction.write_summary(
                     lines, model, res["glossary"], res["minutes_lang"]
                 )
         finally:

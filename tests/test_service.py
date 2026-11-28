@@ -415,6 +415,37 @@ class WithService(ServiceFixture):
         with self.assertRaises(SystemExit):
             self.run_cli("refine", "output/meeting.json")  # nothing to do
 
+    def test_summary_to_stdout_and_to_files(self):
+        self.start_worker()
+        calls = []
+
+        def fake_summary(lines_by_file, model, glossary, lang):
+            calls.append((list(lines_by_file), lang))
+            return {k: "Saludan." for k in lines_by_file}
+
+        def fake_minutes(lines_by_file, model, glossary, lang):
+            return {k: "## Resumen\nNada destacable" for k in lines_by_file}
+
+        with (
+            mock.patch.object(service.correction, "write_summary", fake_summary),
+            mock.patch.object(service.correction, "write_minutes", fake_minutes),
+            mock.patch.object(service.correction, "unload", lambda model: None),
+        ):
+            out, _ = self.run_cli("note", "meeting.m4a", "-s")
+            self.assertEqual(out.strip(), "Saludan.")  # plain text: no title
+            out, _ = self.run_cli("meeting", "meeting.m4a", "-o", "-", "-sm")
+            self.assertTrue(out.startswith("# Resumen: meeting\n\nSaludan."))  # summary first
+            self.assertIn("# Acta: meeting", out)
+            out, _ = self.run_cli("note", "meeting.m4a", "-s", "-f", "json")
+            self.assertEqual(json.loads(out)["summary"], "Saludan.")
+            self.assertEqual([p.name for p in self.project.iterdir()], ["meeting.m4a"])
+            self.run_cli("meeting", "meeting.m4a")
+            self.run_cli("refine", "output/meeting.json", "-s")
+        self.assertEqual(calls[0], (["audio-1"], "es"))  # no name to the service
+        summary = self.project / "output" / "meeting.summary.md"
+        self.assertEqual(summary.read_text(), "# Resumen: meeting\n\nSaludan.\n")
+        self.assertFalse((self.project / "output" / "meeting.minutes.md").exists())
+
 
 class OverTheNetwork(ServiceFixture):
     """The same service, also on TCP with tokens: what another machine (or VM) would use."""
@@ -553,6 +584,27 @@ class Translation(unittest.TestCase):
         self.assertEqual([t["text"] for t in out], ["hello", "adiós"])
         self.assertEqual([t["speaker"] for t in out], ["speaker_0", "speaker_1"])
         self.assertEqual(turns[0]["text"], "hola")  # the input is not modified
+
+
+class Summary(unittest.TestCase):
+    def test_short_goes_straight_to_the_summary_and_long_through_notes(self):
+        c = service.correction
+        seen = []
+
+        def fake_chat(host, model, system, user):
+            seen.append("summary" if system.startswith(c.PROMPTS["es"]["summary"]) else "notes")
+            return "ok"
+
+        with mock.patch.object(c, "_chat_text", fake_chat):
+            self.assertEqual(c.write_summary({"a": ["[00:00:00] Speaker 1: hola"]}), {"a": "ok"})
+            self.assertEqual(seen, ["summary"])
+            seen.clear()
+            long_ = [f"[00:00:{i:02d}] Speaker 1: " + "palabra " * 50 for i in range(4)]
+            c.write_summary({"a": long_}, max_words=100)
+        self.assertEqual(seen, ["notes", "notes", "summary"])
+
+    def test_prompts_in_another_language(self):
+        self.assertIn("Write in French", service.correction.prompts_for("fr")["summary"])
 
 
 class StopChildren(unittest.TestCase):
