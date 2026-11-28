@@ -38,6 +38,7 @@ complete -c scribe -n "__fish_seen_subcommand_from note meeting collect" -s f -l
 complete -c scribe -n "__fish_seen_subcommand_from note meeting collect" -l meta-only -d "Only metadata of the files, as JSON"
 complete -c scribe -n "__fish_seen_subcommand_from note meeting" -s l -l language -x -a "auto es en fr de it pt ca gl eu nl" -d "Language of the audio"
 complete -c scribe -n "__fish_seen_subcommand_from meeting" -l asr -x -a "dicow canary" -d "ASR model"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting" -l captions -d "Use the video's own captions"
 complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s c -l correct -d "Correct with the local LLM"
 complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s t -l translate -x -a "en es fr de it pt ca gl eu nl" -d "Translate into"
 complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s m -l minutes -d "Minutes of a meeting"

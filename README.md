@@ -19,7 +19,7 @@ when the daemon serves [other machines](#from-other-machines).
 ## Requirements
 
 - Linux with an NVIDIA GPU and a driver supporting CUDA 13; ~12 GB of free VRAM.
-- Python 3.12, [uv](https://docs.astral.sh/uv/) and `ffmpeg` on the PATH.
+- Python 3.12, [uv](https://docs.astral.sh/uv/) and `ffmpeg` on the PATH; `yt-dlp` for links.
 - For correction and minutes: Ollama with `qwen3.8:27b-q6-mtp` (or another, with `--llm`;
   `OLLAMA_HOST` if it is not on `localhost:11434`). If Ollama has a model pinned in memory,
   release it first.
@@ -31,7 +31,7 @@ With Nix + direnv, entering the folder is enough (`direnv allow` after reviewing
 ### With Nix
 
 The flake exports the package (`packages.x86_64-linux.scribe`, and `overlays.default`). It
-brings the command, the service, Python, uv and ffmpeg; the heavy Python packages (PyTorch,
+brings the command, the service, Python, uv, ffmpeg and yt-dlp; the heavy Python packages (PyTorch,
 NeMo, the DiCoW stage) uv installs from the locks into `~/.local/share/scribe`, once:
 
 ```sh
@@ -125,6 +125,28 @@ meeting's) has speakers and times, `json` everything.
 To stdout **nothing is left behind**: no file, no voice saved, and the service is not even
 told the file's name. Known voices are still recognised, read-only. That is why `note` does
 it by default, and it suits a public video or someone else's audio.
+
+### Links and the video's own captions
+
+A link instead of a file is fetched with [yt-dlp](https://github.com/yt-dlp/yt-dlp)
+(YouTube, Instagram, TikTok, podcasts… any site it knows):
+
+```sh
+scribe meeting -s 'https://www.youtube.com/watch?v=…'   # ./output/<title>.{md,json,summary.md}
+scribe note -o - 'https://…'                             # to stdout, nothing left behind
+scribe note --captions 'https://…'                       # the site's captions, no GPU
+```
+
+The audio waits in a private temporary folder until it is uploaded, then goes. To stdout the
+service never sees the link or the title; in files the JSON keeps the link as the source.
+One video per link (a playlist is refused). Sites that want a login (much of Instagram) are
+not supported yet.
+
+`--captions` uses the subtitles that come with the video instead of transcribing it: the
+site's human ones first, else its automatic ones but only in the language spoken (the others
+are machine translations), or a text subtitle track inside a local file. It takes seconds and
+no GPU, but it is one speaker and the site's quality (automatic captions come without
+punctuation: `-c` helps). Where there are none, the audio is transcribed as usual.
 
 ### Language
 

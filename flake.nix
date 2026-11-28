@@ -48,6 +48,8 @@
 
         makeWrapperArgs = [
           "--set-default" "SCRIBE_SERVICE_CMD" "${placeholder "out"}/libexec/scribe-service"
+          # The client's own tools: links (yt-dlp) and subtitle tracks (ffprobe, ffmpeg).
+          "--suffix" "PATH" ":" (lib.makeBinPath [ pkgs.yt-dlp pkgs.ffmpeg ])
         ];
 
         postInstall = ''

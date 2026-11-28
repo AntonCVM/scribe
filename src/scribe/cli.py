@@ -39,7 +39,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from scribe import protocol, render, voices
+from scribe import protocol, render, sources, voices
 
 # What starts the service when nothing answers on this machine's socket. Installed, the
 # package's wrapper (nix/scribe-service.sh) sets it; from a checkout, the repo's script.
@@ -290,10 +290,10 @@ def propagate(libs, mapping, sources, skip=None):
 
 def save_transcript(r, out, libs, attendees, quiet):
     """Write the JSON and .md of a transcribed audio and recognise its voices."""
-    audio = Path(r["audio"])
-    j = out / f"{audio.stem}.json"
+    stem = r.get("stem") or Path(r["audio"]).stem
+    j = out / f"{stem}.json"
     d = {
-        "audio": str(audio),
+        "audio": r["audio"],
         "asr": r["asr"],
         "profile": r["profile"],
         "language": r["language"],
@@ -319,10 +319,10 @@ def save_transcript(r, out, libs, attendees, quiet):
                 best = next(iter(rec["scores"].get(h, {}).items()), None)
                 if who:
                     detail = f" ({best[1]:.2f})" if best and best[0] == who else " (new)"
-                    note(f"[voices] {audio.stem}: {h} → {who}{detail}")
+                    note(f"[voices] {stem}: {h} → {who}{detail}")
                 else:
                     near = f" (closest: {best[0]} {best[1]:.2f})" if best else ""
-                    note(f"[voices] {audio.stem}: {h} not recognised{near}")
+                    note(f"[voices] {stem}: {h} not recognised{near}")
     save_json(j, d)
     write_markdowns(j, d)
     return j, d
@@ -500,15 +500,57 @@ def audio_language(value):
 STDIN = "-"
 
 
-def stage_stdin():
-    """Copy standard input to a private temporary file (an upload needs its length first);
-    the caller deletes it."""
+def stage_stdin(workdir):
+    """Copy standard input to a file in the private `workdir` (an upload needs its length
+    first)."""
     if sys.stdin.isatty():
         raise SystemExit("`-` reads the audio from standard input, and nothing is piped in.")
-    fd, name = tempfile.mkstemp(prefix="scribe-stdin-", dir=os.environ.get("XDG_RUNTIME_DIR"))
-    with os.fdopen(fd, "wb") as f:
+    path = workdir / "stdin"
+    with path.open("wb") as f:
         shutil.copyfileobj(sys.stdin.buffer, f)
-    return Path(name)
+    return path
+
+
+def prepare(a, workdir, args, stdout):
+    """One input (a file, `-` or a link) ready to go: {path to upload, ref, display, stem,
+    result}. `result` is already the transcript when `--captions` found some (then nothing
+    is uploaded). `ref`: how the result names the audio. A saved transcript remembers where
+    its audio is (to name voices later: the file, or the link); one to stdout tells the
+    service no name at all. `display` and `stem` stay on this side."""
+    info = None
+    if a == STDIN:
+        path, display, stem = stage_stdin(workdir), "stdin", "stdin"
+        ref = "audio" if stdout else "stdin"
+    elif sources.is_url(a):
+        info, info_path = sources.probe(a, workdir)
+        display = stem = sources.stem_of(info)
+        note(f"[link] {display}")
+        path, ref = None, a
+    else:
+        path, display, stem = Path(a), Path(a).name, Path(a).stem
+        ref = str(path.resolve())
+    found = None
+    if args.captions:
+        if info is not None:
+            found = sources.site_captions(info, info_path, args.language, workdir)
+        else:
+            found = sources.file_captions(path, args.language)
+        if not found:
+            note(f"[captions] {display}: none in the audio's language, transcribing it")
+    if found:
+        text, lang, kind = found
+        r = sources.result(text, lang, kind, "audio" if stdout else ref, args.profile,
+                           (info or {}).get("duration"))  # fmt: skip
+        if r:
+            words = sum(len(t["text"].split()) for t in r["turns"])
+            note(f"[captions] {display}: {kind}, {lang}, {words} words")
+            return {"path": None, "ref": ref, "display": display, "stem": stem, "result": r}
+        note(f"[captions] {display}: empty, transcribing it")
+    if path is None:
+        path = sources.download_audio(info_path, workdir)
+    if stdout:
+        ref = "audio" if a == STDIN else f"audio{path.suffix}"
+    return {"path": path, "ref": ref, "display": display, "stem": stem, "result": None}
 
 
 def plain_doc(r, names=None, voices_=None):
@@ -614,10 +656,12 @@ def cmd_transcribe(ap, args):
     llm = args.correct or args.minutes or args.summary or args.translate
     if args.no_wait and llm:
         ap.error("--no-wait does not chain the LLM stage: use `scribe refine` afterwards")
+    if args.no_wait and args.captions:
+        ap.error("--captions does not go through the queue: drop --no-wait")
     if args.audios.count(STDIN) > 1:
         ap.error("only one audio can come from standard input")
     for a in args.audios:
-        if a != STDIN and not Path(a).is_file():
+        if a != STDIN and not sources.is_url(a) and not Path(a).is_file():
             ap.error(f"the audio does not exist: {a}")
 
     libs = Libraries(args.voices)
@@ -630,22 +674,17 @@ def cmd_transcribe(ap, args):
     else:
         prints = libs.has_someone_to_compare()
 
-    ensure_service()
-    staged = stage_stdin() if STDIN in args.audios else None
-    try:
+    # Downloads and standard input wait in a private folder until they are uploaded.
+    with tempfile.TemporaryDirectory(prefix="scribe-", dir=os.environ.get("XDG_RUNTIME_DIR")) as w:
+        inputs = []
+        for k, a in enumerate(args.audios):
+            (workdir := Path(w) / str(k)).mkdir()
+            inputs.append(prepare(a, workdir, args, stdout))
         audios = []
-        for a in args.audios:
-            path = staged if a == STDIN else Path(a)
-            # `ref`: how the result names the audio. A saved transcript remembers where its
-            # audio is (to name voices later); one to stdout tells the service no name at all.
-            if stdout:
-                ref = f"audio{path.suffix}" if a != STDIN else "audio"
-            else:
-                ref = "stdin" if a == STDIN else str(path.resolve())
-            audios.append({"upload": send_audio(path, ephemeral=stdout), "ref": ref})
-    finally:
-        if staged:
-            staged.unlink(missing_ok=True)
+        if pending := [i for i in inputs if i["result"] is None]:
+            ensure_service()
+            for i in pending:
+                audios.append({"upload": send_audio(i["path"], ephemeral=stdout), "ref": i["ref"]})
     params = {
         "audios": audios,
         "profile": args.profile,
@@ -657,9 +696,13 @@ def cmd_transcribe(ap, args):
     if args.no_wait:
         print(job("transcribe", params, wait=False))
         return
-    results = job("transcribe", params)["audios"]
+    transcribed = iter(job("transcribe", params)["audios"] if audios else [])
+    results = []
+    for i in inputs:
+        r = i["result"] or next(transcribed)
+        results.append({**r, "stem": i["stem"]})
     if stdout:
-        display = ["stdin" if a == STDIN else Path(a).name for a in args.audios]
+        display = [i["display"] for i in inputs]
         failures = to_stdout(results, display, args, libs, read_only, llm)
     else:
         failures = to_files(results, Path(out).resolve(), args, libs, llm)
@@ -1009,7 +1052,9 @@ def _transcribe_parser(sub, profile, help_, description, out_default):
         "audios",
         nargs="+",
         metavar="AUDIO",
-        help="input audio (m4a, mp3, ogg, opus, wav, a video…); - reads it from standard input",
+        help="input audio (m4a, mp3, ogg, opus, wav, a video…), or a link to a video or audio "
+        "online (YouTube, Instagram, podcasts…: fetched with yt-dlp); - reads it from standard "
+        "input",
     )
     _output_options(p, out_default)
     p.add_argument(
@@ -1026,6 +1071,14 @@ def _transcribe_parser(sub, profile, help_, description, out_default):
             default="dicow",
             help="dicow: better with overlaps (default); canary: more readable on clean audio",
         )
+    p.add_argument(
+        "--captions",
+        action="store_true",
+        help="use the captions that come with the video instead of transcribing: the site's "
+        "(human ones first, else its automatic ones in the language spoken) or a text "
+        "subtitle track in the file. No GPU, but one speaker and the site's quality; where "
+        "there are none, it is transcribed as usual",
+    )
     llm_options(p)
     _voices_dir(p)
     p.add_argument("--no-voices", action="store_true", help="neither recognise nor save voices")
