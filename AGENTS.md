@@ -3,7 +3,8 @@
 Local service that transcribes meetings, calls and voice messages telling speakers apart,
 writes minutes and recognises known voices, **all on your own hardware**: the audio is client
 conversations and never leaves your machines (the service can serve others on your private
-network: README, "From other machines"). Tuned for Spanish; other languages via `--language`.
+network: README, "From other machines"). Tuned for Spanish; the language is detected (`-l`
+forces it).
 
 ## Architecture
 
@@ -31,7 +32,8 @@ client (you or an agent, from any folder or machine)   service (one process, one
 - `cli.py`: client, a single `scribe` command with subcommands. Starts the service if it
   is not running (`scripts/service.sh`, as the transient systemd user unit
   `scribe`: logs in the journal). Progress goes to stderr; stdout carries only
-  paths, metadata (`--json`) or the text when nothing is saved.
+  the result with `-o -` (nothing written, no voice saved, no file name sent to the
+  service) or metadata of the written files (`--meta-only`).
 - `voices.py`: voice-print libraries (standard library only). `render.py`: Markdown.
 - `correction.py`: LLM stage (Ollama). The service runs it, since it competes for the VRAM.
 
@@ -52,10 +54,14 @@ slot on the GPU (asking for another frees the previous one).
 
 1. `ffmpeg` converts each audio to 16 kHz mono WAV (`-protocol_whitelist file`: local only).
 2. **Diarization**: `nvidia/Nemotron-3-Diarization`, up to 8 speakers.
-3. **Voice prints** (if the client has someone to compare with, or automatic saving):
+3. **Language** (`-l auto`, the default): `langid_ambernet` (NeMo, VoxLingua107) over up to
+   four ≤10 s stretches of speech, probabilities averaged; restricted to Canary's 25
+   languages unless the audio goes to DiCoW. Kept outside the single model slot (it is
+   small), so it does not evict Canary between notes.
+4. **Voice prints** (if the client has someone to compare with, or automatic saving):
    TitaNet-L over the stretches where each speaker is alone, in chunks of ≤10 s up to 90 s;
    duration-weighted mean, dropping chunks that look <0.4 like the mean of the rest.
-4. **ASR** (`--asr`):
+5. **ASR** (`--asr`):
    - **`dicow`** (default): `BUT-FIT/DiCoW_v3_MLC`, Whisper large-v3-turbo conditioned on
      diarization masks; it transcribes the whole recording once per speaker, so it
      **recovers what is said even when people talk over each other**. Own environment
@@ -66,10 +72,10 @@ slot on the GPU (asking for another frees the previous one).
      timestamps; speaker per sentence (≥70 % of its time; otherwise word by word; islands of
      ≤2 words absorbed). More readable on clean audio; in overlaps it only hears the
      dominant voice. If it returns text without timestamps, the window is split and retried.
-5. **Profile `note`** (voice message, one person): no diarization, Canary directly with
-   windows cut by energy; Canary stays loaded between notes. Without `--out`, the text goes
-   to stdout and nothing is written.
-6. **LLM stage** (`--correct`, `--translate`, `--minutes`; a separate job in the same queue), Ollama
+6. **`scribe note`** (voice message, one person): no diarization, Canary directly with
+   windows cut by energy; Canary stays loaded between notes. Its default is `-o -`: the text
+   to stdout, nothing written.
+7. **LLM stage** (`--correct`, `--translate`, `--minutes`; a separate job in the same queue), Ollama
    `qwen3.8:27b-q6-mtp`, no thinking, `num_ctx` 16384; unloaded at the end (`keep_alive: 0`):
    - **Shared glossary of the batch** (`output/glossary.txt`): extraction per fragment and a
      consolidation. It is noisy; review it once per client and leave it as `./glossary.txt`
@@ -86,15 +92,16 @@ slot on the GPU (asking for another frees the previous one).
    - **Minutes** → `<name>.minutes.md`: notes per fragment of ~3000 words and a synthesis
      with fixed sections. Inventing is forbidden. Written from the translation if there is
      one, and in its language; the title follows that language (`render.MINUTES_TITLE`).
-     Speaker labels stay `Speaker N` (they are what `name` replaces later).
+     Speaker labels stay `Speaker N` (they are what `label` replaces later).
    - **Prompts**: correction and glossary follow the transcript (`--prompt-lang`: `es`, tuned
      for Spanish from Spain, or `en`, language-neutral; default `es` when all the audio is
      Spanish). Translation and minutes follow the language they write in: Spanish prompts for
      `es`, otherwise the English ones with the language filled in (`prompts_for`).
 
-**Language**: `--language` (default `es`) is passed to both ASR models and stored in the
-JSON. Only Spanish has been run; other languages are untested, and so is translation with
-the real LLM. There is no language detection yet.
+**Language**: `-l/--language` (default `auto`: detected, step 3) is passed to both ASR
+models and stored in the JSON. Canary needs it (source and target language go in the same
+prompt: a wrong one can make it translate). Only Spanish has been run; other languages are
+untested, and so is translation with the real LLM.
 
 ## Voices
 
@@ -123,18 +130,27 @@ plus those marked `always`).
 
 ## Commands
 
-- `scribe run AUDIO… [--profile meeting|note] [--asr …] [--language es] [--correct]
-  [--translate LANG] [--minutes] [--out DIR] [--attendees "A, B"] [--json]
-  [--no-wait | --collect ID]`
-  `--no-save`: everything to stdout, no file or voice saved, and the audio's name stays out
-  of the progress and the journal (other jobs do log the file name).
-- `scribe correct JSON… [--minutes|--only-minutes] [--no-correct] [--translate LANG]
-  [--prompt-lang es|en]` (LLM only; `--no-correct` reuses the earlier correction)
-- `scribe name JSON speaker_1=Name …` (names in one recording; saves the voice)
+Short and long options are equivalent (`-o/--out`, `-l/--language`, `-c/--correct`,
+`-t/--translate`, `-m/--minutes`, `-f/--format`, `-g/--glossary`); keep both when adding one
+that is used often.
+
+- `scribe note AUDIO…` / `scribe meeting AUDIO… [--asr dicow|canary] [--attendees "A, B"]`,
+  both with `[-o DIR|-] [-f text|md|json] [--meta-only] [-l auto|CODE] [-c] [-t LANG] [-m]
+  [--no-voices] [--no-wait]`. The command is the profile. `-` as AUDIO reads stdin (spooled
+  to a private temporary file, deleted after the upload). `-o -`: the most finished result
+  (minutes > translation > correction > transcript) to stdout, the LLM stage in memory,
+  nothing written; the service gets `audio.<ext>` as the name. `note` defaults to `-o -`,
+  `meeting` to `./output`.
+- `scribe refine JSON… [-c] [-t LANG] [-m] [--prompt-lang es|en]` (LLM only; nothing
+  implied: translation and minutes reuse the earlier correction if there is one)
+- `scribe label JSON speaker_1=Name … [--no-voices]` (names in one recording; saves the
+  voice)
 - `scribe voices [list|suggest|auto on/off|name|merge|link|promote|confirm|delete|
-  always|enroll AUDIO Name]`
-- `scribe queue` (what the service holds); `scribe cancel ID` (queued or running;
-  Ctrl-C on a waiting `run` does the same); `scribe serve` (the daemon)
+  always|enroll AUDIO Name]` (`_voices`/`_candidates`: for the completion, kept out of the
+  help)
+- `scribe queue`; `scribe collect ID` (as it was sent: a `-o -` job only to stdout);
+  `scribe cancel ID` (queued or running; Ctrl-C on a waiting command does the same);
+  `scribe setup`; `scribe serve` (the daemon)
 
 ## Measured decisions (Oct 2026)
 
@@ -211,12 +227,13 @@ stateless service, voices scoped per project — but each piece exists elsewhere
   only echoed back. No endpoint may read or write the client's files.
 - **Agents do not read the content of transcripts** (`output/`) unless the user explicitly
   allows it for specific recordings: putting it in the context of a cloud model breaks the
-  "all local" promise. To verify, `--json` (metadata without text) and statistics. Nor do
-  they list or print real voice libraries: to test, use synthetic libraries.
+  "all local" promise. To verify, `--meta-only` (metadata without text) and statistics;
+  never `-o -` (`note`'s default) or `-f json`, which print the content. Nor do they list or
+  print real voice libraries: to test, use synthetic libraries.
 - **Voice prints = biometric data (GDPR art. 9), named or not**: only from people who have
   consented. Automatic saving is **off by default** and is turned on per project
   (`scribe voices auto on`) only where everyone speaking has consented. Without it, the
-  library only grows with `scribe name` / `scribe voices enroll`. Agents do not turn
+  library only grows with `scribe label` / `scribe voices enroll`. Agents do not turn
   automatic saving on or enrol voices on their own.
 - The service does not write outside its temporaries and does not read voice libraries:
   prints travel to the client, and the client compares and stores.
@@ -265,8 +282,8 @@ stateless service, voices scoped per project — but each piece exists elsewhere
 
 - Calibrate the voice thresholds and τ on real recordings; consider Meet2Notes' margin and
   fragment-agreement criteria.
-- Other languages and translation: untested with the real models; language detection.
-- Translation and LLM stage for `--no-save` jobs (today they only print the transcript).
+- Other languages and translation: untested with the real models; language detection
+  measured only on Spanish.
 - If the service is killed with SIGKILL in the middle of DiCoW, that subprocess is orphaned
   until it finishes (SIGTERM does stop it).
 - Warn if Ollama does not load the LLM 100 % on GPU (query `/api/ps` after loading).
