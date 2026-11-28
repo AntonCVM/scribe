@@ -56,7 +56,8 @@
           install -Dm644 -t $out/share/scribe/dicow dicow/pyproject.toml dicow/uv.lock dicow/dicow_batch.py
           mkdir -p $out/libexec
           substitute nix/scribe-service.sh $out/libexec/scribe-service \
-            --subst-var-by path ${lib.makeBinPath [ pkgs.uv pkgs.ffmpeg pkgs.coreutils ]} \
+            --subst-var-by path ${lib.makeBinPath [ pkgs.uv pkgs.ffmpeg pkgs.coreutils pkgs.stdenv.cc ]} \
+            --subst-var-by cc ${pkgs.stdenv.cc}/bin/cc \
             --subst-var-by python ${python}/bin/python3.12 \
             --subst-var-by libPath ${wheelLibs} \
             --subst-var-by share $out/share/scribe \

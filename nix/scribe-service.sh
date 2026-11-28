@@ -20,6 +20,9 @@ export UV_PYTHON="@python@" UV_PYTHON_DOWNLOADS=never
 export LD_LIBRARY_PATH="@libPath@:/run/opengl-driver/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # Triton (torch.compile) looks for libcuda with /sbin/ldconfig, which NixOS lacks.
 export TRITON_LIBCUDA_PATH=/run/opengl-driver/lib
+# Triton compiles a small C launcher the first time it builds a kernel (flex_attention in
+# the diarizer): it needs a C compiler, which the devShell brings without saying so.
+export CC="@cc@"
 
 data="${XDG_DATA_HOME:-$HOME/.local/share}/scribe"
 main_env="$data/env"
