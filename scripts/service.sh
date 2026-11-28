@@ -15,6 +15,6 @@ fi
 
 # Inside the devShell (or on a machine without Nix, with the toolchain installed) run directly.
 if [ -n "${TRITON_LIBCUDA_PATH:-}" ] || ! command -v nix >/dev/null 2>&1; then
-  exec uv run --frozen transcribe serve "$@"
+  exec uv run --frozen scribe serve "$@"
 fi
-exec nix develop "$ROOT" -c uv run --frozen transcribe serve "$@"
+exec nix develop "$ROOT" -c uv run --frozen scribe serve "$@"

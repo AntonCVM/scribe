@@ -1,5 +1,5 @@
 [project]
-name = "transcribe-dicow"
+name = "scribe-dicow"
 version = "0.1.0"
 description = "ASR stage with DiCoW (diarization-conditioned Whisper), in its own environment"
 requires-python = ">=3.12,<3.13"

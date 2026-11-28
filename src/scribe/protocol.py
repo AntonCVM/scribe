@@ -1,6 +1,6 @@
 """Messages between client and service: one JSON line per message over a Unix socket.
 
-The socket lives in `$XDG_RUNTIME_DIR/transcribe/` (0700, in memory, gone at logout): its
+The socket lives in `$XDG_RUNTIME_DIR/scribe/` (0700, in memory, gone at logout): its
 permissions are the access control, there is no network port.
 
 Requests ({"op": …}) and replies:
@@ -25,12 +25,12 @@ from pathlib import Path
 
 
 def socket_path():
-    if path := os.environ.get("TRANSCRIBE_SOCKET"):
+    if path := os.environ.get("SCRIBE_SOCKET"):
         return Path(path)
     base = os.environ.get("XDG_RUNTIME_DIR")
     if not base:
-        raise RuntimeError("XDG_RUNTIME_DIR (or TRANSCRIBE_SOCKET) is needed to place the socket.")
-    return Path(base) / "transcribe" / "service.sock"
+        raise RuntimeError("XDG_RUNTIME_DIR (or SCRIBE_SOCKET) is needed to place the socket.")
+    return Path(base) / "scribe" / "service.sock"
 
 
 def write(f, message):

@@ -10,8 +10,8 @@ memory) deleted when each job ends. Uncollected results live in memory and expir
 - A running job can be cancelled: it stops at the next step (an audio, a Canary window, an
   LLM block; DiCoW is stopped at once). In a joint batch, the batch only stops when all its
   jobs are cancelled; otherwise the cancelled one's result is discarded.
-- After `TRANSCRIBE_UNLOAD_S` (300 s) without work it frees the GPU; after
-  `TRANSCRIBE_EXIT_S` (1800 s) without work or pending results, it exits. The client starts
+- After `SCRIBE_UNLOAD_S` (300 s) without work it frees the GPU; after
+  `SCRIBE_EXIT_S` (1800 s) without work or pending results, it exits. The client starts
   it when needed (`scripts/service.sh`).
 
 Standard output (the journal, if systemd launches it) only carries progress: file names and
@@ -34,10 +34,10 @@ import threading
 import time
 import traceback
 
-from transcribe_service import core, correction, protocol, render
+from scribe import core, correction, protocol, render
 
-UNLOAD_S = float(os.environ.get("TRANSCRIBE_UNLOAD_S") or 300)
-EXIT_S = float(os.environ.get("TRANSCRIBE_EXIT_S") or 1800)
+UNLOAD_S = float(os.environ.get("SCRIBE_UNLOAD_S") or 300)
+EXIT_S = float(os.environ.get("SCRIBE_EXIT_S") or 1800)
 EXPIRY_S = 3600  # uncollected results
 FINAL = ("done", "error", "cancelled")
 LANGUAGE_CODE = re.compile(r"^[a-z]{2,3}(-[A-Za-z]{2,4})?$")

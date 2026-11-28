@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from transcribe_service import voices
+from scribe import voices
 
 DIM = 16
 

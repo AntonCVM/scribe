@@ -6,21 +6,21 @@ applied and the files are written:
 - `./output/` (or `--out`): `<name>.json`, `.md`, `.corrected.md`, `.<lang>.md`
   (translation), `.minutes.md`.
 - `./voices/library.json` (or `--voices`): this project's voices.
-- `~/.local/share/transcribe/voices/`: voices shared between projects.
+- `~/.local/share/scribe/voices/`: voices shared between projects.
 - `./glossary.txt`, if present: this project's reviewed glossary.
 
 Standard library only: it starts instantly from any folder and without the models'
 environment. Progress goes to stderr; stdout carries only the result (paths, metadata with
 `--json`, or the text when nothing is saved).
 
-    transcribe run AUDIO…        transcribe (meetings, calls, voice notes)
-    transcribe correct JSON…     LLM stage on saved transcripts: correction, translation,
+    scribe run AUDIO…        transcribe (meetings, calls, voice notes)
+    scribe correct JSON…     LLM stage on saved transcripts: correction, translation,
                                  minutes
-    transcribe name JSON a=B…    name the speakers of a recording
-    transcribe voices …          saved voices: list, name, link, promote…
-    transcribe queue             what the service is doing
-    transcribe cancel ID         cancel a job, queued or running
-    transcribe serve             the service itself (normally started on demand)
+    scribe name JSON a=B…    name the speakers of a recording
+    scribe voices …          saved voices: list, name, link, promote…
+    scribe queue             what the service is doing
+    scribe cancel ID         cancel a job, queued or running
+    scribe serve             the service itself (normally started on demand)
 """
 
 import argparse
@@ -34,7 +34,7 @@ import sys
 import time
 from pathlib import Path
 
-from transcribe_service import protocol, render, voices
+from scribe import protocol, render, voices
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -62,8 +62,8 @@ def start_service():
     script = str(ROOT / "scripts" / "service.sh")
     note("[service] not running: starting it")
     if shutil.which("systemd-run"):
-        command = ["systemd-run", "--user", "--unit=transcribe-service", "--collect", "--quiet"]
-        for v in ("PATH", "OLLAMA_HOST", "TRANSCRIBE_SOCKET"):
+        command = ["systemd-run", "--user", "--unit=scribe", "--collect", "--quiet"]
+        for v in ("PATH", "OLLAMA_HOST", "SCRIBE_SOCKET"):
             if os.environ.get(v):
                 command.append(f"--setenv={v}={os.environ[v]}")
         # If the unit already exists (it is starting), this fails and it does not matter:
@@ -83,7 +83,7 @@ def connect(wait=180):
     try:
         return _connect()
     except OSError:
-        if os.environ.get("TRANSCRIBE_NO_AUTOSTART"):
+        if os.environ.get("SCRIBE_NO_AUTOSTART"):
             raise SystemExit("The service is not running.") from None
     start_service()
     limit = time.time() + wait
@@ -93,7 +93,7 @@ def connect(wait=180):
         except OSError:
             time.sleep(0.5)
     raise SystemExit(
-        "The service does not start. Check `journalctl --user -u transcribe-service` or run it "
+        "The service does not start. Check `journalctl --user -u scribe` or run it "
         f"by hand to see the error: {ROOT / 'scripts' / 'service.sh'}"
     )
 
@@ -390,7 +390,7 @@ def language_code(value):
     return value
 
 
-# --- transcribe run --------------------------------------------------------------------------
+# --- scribe run ------------------------------------------------------------------------------
 
 
 def cmd_run(ap, args):
@@ -403,7 +403,7 @@ def cmd_run(ap, args):
             "--minutes"
         )
     if args.no_wait and llm:
-        ap.error("--no-wait does not chain the LLM stage: use `transcribe correct` afterwards")
+        ap.error("--no-wait does not chain the LLM stage: use `scribe correct` afterwards")
     for a in args.audios:
         if not a.is_file():
             ap.error(f"the audio does not exist: {a}")
@@ -522,12 +522,12 @@ def cmd_queue(ap, args):
 
 
 def cmd_serve(ap, args):
-    from transcribe_service import service
+    from scribe import service
 
     service.main()
 
 
-# --- transcribe name -------------------------------------------------------------------------
+# --- scribe name -----------------------------------------------------------------------------
 
 
 def _prints_from_service(audio, segments, speakers):
@@ -572,7 +572,7 @@ def cmd_name(ap, args):
                     if shared:
                         note(
                             f"[voices] there is a shared voice «{name}»: if it is the same "
-                            f"person, `transcribe voices link {final} {name}`"
+                            f"person, `scribe voices link {final} {name}`"
                         )
                 elif h in new:
                     final = voices.enroll(
@@ -595,7 +595,7 @@ def cmd_name(ap, args):
     note(f"[ok] names applied in {j.stem}")
 
 
-# --- transcribe voices -----------------------------------------------------------------------
+# --- scribe voices ---------------------------------------------------------------------------
 
 
 def _table(rows):
@@ -694,7 +694,7 @@ def cmd_voices(ap, args):
             if same:
                 print(
                     f"There is a shared voice «{args.name}»: if it is the same person, "
-                    f"`transcribe voices link {final} {args.name}`."
+                    f"`scribe voices link {final} {args.name}`."
                 )
         elif args.action == "merge":
             a, b = voices.find(local, args.voice), voices.find(local, args.other)
@@ -757,7 +757,7 @@ def _voices_dir(ap):
 
 def build_parser():
     ap = argparse.ArgumentParser(
-        prog="transcribe",
+        prog="scribe",
         description="Local transcription service: who said what, minutes and known voices",
     )
     sub = ap.add_subparsers(dest="command", required=True)
@@ -874,7 +874,7 @@ def build_parser():
     p = sub.add_parser("queue", help="what the service has queued or running")
     p.set_defaults(func=cmd_queue)
     p = sub.add_parser("cancel", help="cancel a job, queued or running")
-    p.add_argument("id", help="as shown by `transcribe queue` or `run --no-wait`")
+    p.add_argument("id", help="as shown by `scribe queue` or `run --no-wait`")
     p.set_defaults(func=cmd_cancel)
     p = sub.add_parser("serve", help="run the service (normally started on demand)")
     p.set_defaults(func=cmd_serve)

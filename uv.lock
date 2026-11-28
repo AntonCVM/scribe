@@ -1888,7 +1888,7 @@ wheels = [
 ]
 
 [[package]]
-name = "transcribe-service"
+name = "scribe"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

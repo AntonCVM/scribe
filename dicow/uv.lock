@@ -536,7 +536,7 @@ wheels = [
 ]
 
 [[package]]
-name = "transcribe-dicow"
+name = "scribe-dicow"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

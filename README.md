@@ -1,4 +1,4 @@
-# transcribe-service
+# scribe
 
 Local service (NVIDIA GPU) that transcribes meetings, calls and voice messages telling
 speakers apart, writes minutes and recognises known voices. Tuned for Spanish.
@@ -11,7 +11,7 @@ speakers apart, writes minutes and recognises known voices. Tuned for Spanish.
 - **Names**: local voice prints (TitaNet).
 
 A daemon acts as a single queue in front of the GPU and **stores nothing**: it receives
-audio paths and returns the result. The `transcribe` command is a light client that writes
+audio paths and returns the result. The `scribe` command is a light client that writes
 into the folder it is called from, so each client or project has its own `output/`, voices
 and glossary.
 
@@ -32,23 +32,23 @@ uv sync --frozen
 cp .env.local.example .env.local   # optional: where to keep the models
 ```
 
-The command ends up in `.venv/bin/transcribe`. To use it from any folder, link it into your
+The command ends up in `.venv/bin/scribe`. To use it from any folder, link it into your
 PATH:
 
 ```sh
-ln -s "$PWD"/.venv/bin/transcribe ~/.local/bin/
+ln -s "$PWD"/.venv/bin/scribe ~/.local/bin/
 ```
 
 The service starts by itself with the first job (`scripts/service.sh`; with systemd, as the
-user unit `transcribe-service`: `journalctl --user -u transcribe-service`), frees the GPU
-after 5 min without work and exits after 30. `transcribe queue` shows what it is doing.
+user unit `scribe`: `journalctl --user -u scribe`), frees the GPU
+after 5 min without work and exits after 30. `scribe queue` shows what it is doing.
 
 ## Usage
 
 From the client's or project's folder:
 
 ```sh
-transcribe run --correct --minutes meeting1.m4a meeting2.m4a
+scribe run --correct --minutes meeting1.m4a meeting2.m4a
 ```
 
 Several recordings in one command are processed stage by stage: each model is loaded once.
@@ -68,7 +68,7 @@ For each recording, in `./output/` (or `--out`):
 ### Voice messages
 
 ```sh
-transcribe run --profile note message.ogg     # the text, to standard output; saves nothing
+scribe run --profile note message.ogg     # the text, to standard output; saves nothing
 ```
 
 A single voice, no diarization: fast, and the model stays loaded between consecutive notes.
@@ -76,7 +76,7 @@ A single voice, no diarization: fast, and the model stays loaded between consecu
 ### Leaving no trace
 
 ```sh
-transcribe run video.m4a --no-save            # the transcript with speakers, to stdout
+scribe run video.m4a --no-save            # the transcript with speakers, to stdout
 ```
 
 For one-off queries (a public video, someone else's audio): it writes no `output/`, saves no
@@ -86,7 +86,7 @@ still recognised, read-only.
 ### Other languages
 
 ```sh
-transcribe run call.m4a --language en --correct --minutes
+scribe run call.m4a --language en --correct --minutes
 ```
 
 `--language` is passed to the ASR (default `es`). The LLM prompts are in Spanish for Spanish
@@ -96,8 +96,8 @@ English); force either with `--prompt-lang es|en`. Only Spanish has been tested.
 ### Translation
 
 ```sh
-transcribe run call.m4a --language en --correct --translate es --minutes
-transcribe correct output/call.json --no-correct --translate fr   # from the earlier correction
+scribe run call.m4a --language en --correct --translate es --minutes
+scribe correct output/call.json --no-correct --translate fr   # from the earlier correction
 ```
 
 `--translate LANG` adds `call.LANG.md`, same speakers and times, translated turn by turn after
@@ -107,12 +107,12 @@ then written from the translation, in that language.
 ### For agents and scripts
 
 ```sh
-transcribe run call.wav --out /wherever --json
+scribe run call.wav --out /wherever --json
 ```
 
 Only metadata goes to stdout (paths, duration, speakers, words), never the content; progress
 goes to stderr. `--no-wait` queues and returns an id; `--collect ID` picks it up later
-(uncollected results expire in an hour). `transcribe cancel ID` cancels a job, queued or
+(uncollected results expire in an hour). `scribe cancel ID` cancels a job, queued or
 running (it stops at its next step); Ctrl-C while waiting does the same.
 
 ### Glossary
@@ -124,9 +124,9 @@ it as `./glossary.txt` in the client's folder: from then on only that one is use
 ### Only the LLM part
 
 ```sh
-transcribe correct output/*.json --minutes     # corrects and writes minutes
-transcribe correct output/*.json --only-minutes
-transcribe correct output/*.json --no-correct --translate en
+scribe correct output/*.json --minutes     # corrects and writes minutes
+scribe correct output/*.json --only-minutes
+scribe correct output/*.json --no-correct --translate en
 ```
 
 ### Voices
@@ -134,7 +134,7 @@ transcribe correct output/*.json --no-correct --translate en
 **A voice print is biometric data, named or not: keep it only with the person's consent.**
 
 ```sh
-transcribe name output/meeting1.json speaker_0=Ana "speaker_2=Luis Pérez"
+scribe name output/meeting1.json speaker_0=Ana "speaker_2=Luis Pérez"
 ```
 
 Puts the names in that recording and saves each person's voice in that folder's `./voices/`.
@@ -145,11 +145,11 @@ If everyone who speaks in a project has consented, automatic saving also remembe
 has no name yet:
 
 ```sh
-transcribe voices auto on          # in the project's folder
-transcribe run meeting2.m4a --attendees "Ana, Luis"
-transcribe voices                  # project and shared voices
-transcribe voices suggest          # what to link, merge or confirm
-transcribe voices name voice_a3f9c1 Ana       # applied to all their recordings
+scribe voices auto on          # in the project's folder
+scribe run meeting2.m4a --attendees "Ana, Luis"
+scribe voices                  # project and shared voices
+scribe voices suggest          # what to link, merge or confirm
+scribe voices name voice_a3f9c1 Ana       # applied to all their recordings
 ```
 
 Each new speaker gets a stable identifier (`voice_a3f9c1`) that repeats across recordings;
@@ -157,14 +157,14 @@ naming them updates the earlier transcripts. Unnamed voices are deleted after 90
 without reappearing.
 
 Voices that appear in several projects (your own) go to the shared catalogue,
-`~/.local/share/transcribe/voices/`:
+`~/.local/share/scribe/voices/`:
 
 ```sh
-transcribe voices enroll my-note.ogg "My Name" --shared   # from audio that is only you
-transcribe voices always "My Name" on        # consult it in every project
-transcribe voices promote Ana                # move a project voice up (or update it)
-transcribe voices link voice_a3f9c1 Ana      # this project voice is that shared one
-transcribe voices delete Ana [--shared]      # e.g. when consent is withdrawn
+scribe voices enroll my-note.ogg "My Name" --shared   # from audio that is only you
+scribe voices always "My Name" on        # consult it in every project
+scribe voices promote Ana                # move a project voice up (or update it)
+scribe voices link voice_a3f9c1 Ana      # this project voice is that shared one
+scribe voices delete Ana [--shared]      # e.g. when consent is withdrawn
 ```
 
 A project only compares against the shared voices it has linked and those marked `always`.

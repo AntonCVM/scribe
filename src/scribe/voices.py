@@ -7,7 +7,7 @@ Two libraries, same format:
 
 - **Project** (`./voices/library.json`): the people of that client or matter. Only compared
   inside it.
-- **Shared** (`~/.local/share/transcribe/voices/library.json`): voices that cross projects
+- **Shared** (`~/.local/share/scribe/voices/library.json`): voices that cross projects
   (your own). A project only consults the ones it has **linked**, plus those marked `always`.
 
 Each voice keeps its **observations** separately (one print per recording, with its seconds
@@ -83,10 +83,10 @@ def local_path(folder=None):
 
 
 def shared_path():
-    base = os.environ.get("TRANSCRIBE_SHARED_VOICES")
+    base = os.environ.get("SCRIBE_SHARED_VOICES")
     if not base:
         data = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
-        base = Path(data) / "transcribe" / "voices"
+        base = Path(data) / "scribe" / "voices"
     return Path(base).resolve() / "library.json"
 
 

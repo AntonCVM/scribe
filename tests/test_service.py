@@ -16,8 +16,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from scribe import cli, core, service
 from tests.test_voices import voice_print
-from transcribe_service import cli, core, service
 
 
 def fake_batch(items, tmp):
@@ -55,9 +55,9 @@ class WithService(unittest.TestCase):
         self.audio = self.project / "meeting.m4a"
         self.audio.write_bytes(b"not real audio")
         env = {
-            "TRANSCRIBE_SOCKET": str(base / "run" / "service.sock"),
-            "TRANSCRIBE_NO_AUTOSTART": "1",
-            "TRANSCRIBE_SHARED_VOICES": str(base / "shared"),
+            "SCRIBE_SOCKET": str(base / "run" / "service.sock"),
+            "SCRIBE_NO_AUTOSTART": "1",
+            "SCRIBE_SHARED_VOICES": str(base / "shared"),
         }
         (base / "run").mkdir()
         self.enterContext(mock.patch.dict(os.environ, env))
@@ -69,7 +69,7 @@ class WithService(unittest.TestCase):
         self.enterContext(mock.patch.object(service, "log", lambda *a: None))
         self.enterContext(contextlib.chdir(self.project))
         self.service = service.Service(base / "run")
-        self.server = service.Server(os.environ["TRANSCRIBE_SOCKET"], service.Handler)
+        self.server = service.Server(os.environ["SCRIBE_SOCKET"], service.Handler)
         self.server.service = self.service
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.tmp.cleanup)
@@ -80,10 +80,10 @@ class WithService(unittest.TestCase):
         threading.Thread(target=self.service.worker, daemon=True).start()
 
     def run_cli(self, *args):
-        """Run `transcribe ARGS` and return (stdout, stderr)."""
+        """Run `scribe ARGS` and return (stdout, stderr)."""
         out, err = io.StringIO(), io.StringIO()
         with (
-            mock.patch.object(sys, "argv", ["transcribe", *args]),
+            mock.patch.object(sys, "argv", ["scribe", *args]),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):

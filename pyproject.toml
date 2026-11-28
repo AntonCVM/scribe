@@ -1,5 +1,5 @@
 [project]
-name = "transcribe-service"
+name = "scribe"
 version = "0.1.0"
 description = "Local transcription service: who said what, minutes and known voices, 100 % on this machine"
 requires-python = ">=3.12,<3.13"
@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
-transcribe = "transcribe_service.cli:main"
+scribe = "scribe.cli:main"
 
 [dependency-groups]
 dev = ["ruff"]

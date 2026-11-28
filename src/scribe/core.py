@@ -32,7 +32,7 @@ import threading
 import time
 from pathlib import Path
 
-from transcribe_service.voices import MODEL as PRINT_MODEL
+from scribe.voices import MODEL as PRINT_MODEL
 
 DIAR_MODEL = "nvidia/Nemotron-3-Diarization"
 ASR_MODEL = "nvidia/canary-1b-v2"

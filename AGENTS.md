@@ -1,10 +1,8 @@
-# transcribe-service
+# scribe
 
 Local service that transcribes meetings, calls and voice messages telling speakers apart,
 writes minutes and recognises known voices, **all on this machine**: the audio is client
 conversations and never leaves it. Tuned for Spanish; other languages via `--language`.
-
-(The repository folder is still called `transcribir-reuniones`.)
 
 ## Architecture
 
@@ -19,16 +17,16 @@ client (you or an agent, from any folder)            service (one process, one q
 ```
 
 - `core.py`: audio → diarization → voice prints → ASR. Computes and returns; stores nothing.
-- `service.py`: daemon on a Unix socket (`$XDG_RUNTIME_DIR/transcribe/service.sock`, 0600).
+- `service.py`: daemon on a Unix socket (`$XDG_RUNTIME_DIR/scribe/service.sock`, 0600).
   One job at a time; `transcribe` jobs queued together go in one batch. A running job can be
   cancelled: the stages call `check_cancelled()` between steps (each audio, Canary window,
   LLM block) and the DiCoW subprocess is killed with its process group (also when the
   service stops). Temporaries next to the socket (in memory), deleted when each job ends and
   at start/stop. Frees the GPU after
   5 min idle and exits after 30. Protocol in `protocol.py`.
-- `cli.py`: client, a single `transcribe` command with subcommands. Starts the service if it
+- `cli.py`: client, a single `scribe` command with subcommands. Starts the service if it
   is not running (`scripts/service.sh`, as the transient systemd user unit
-  `transcribe-service`: logs in the journal). Progress goes to stderr; stdout carries only
+  `scribe`: logs in the journal). Progress goes to stderr; stdout carries only
   paths, metadata (`--json`) or the text when nothing is saved.
 - `voices.py`: voice-print libraries (standard library only). `render.py`: Markdown.
 - `correction.py`: LLM stage (Ollama). The service runs it, since it competes for the VRAM.
@@ -39,7 +37,7 @@ Everything durable belongs to the caller:
 |---|---|
 | Transcripts, minutes, JSON | the client's `./output/` (or `--out`) |
 | Project voices | the client's `./voices/library.json` (or `--voices`) |
-| Shared voices | `~/.local/share/transcribe/voices/library.json` |
+| Shared voices | `~/.local/share/scribe/voices/library.json` |
 | Reviewed glossary | the client's `./glossary.txt` (or `--glossary-file`) |
 | Models | `VOICE_MODELS_DIR` (default `./models` in the repo; here, `~/models/voice`) |
 
@@ -121,18 +119,18 @@ plus those marked `always`).
 
 ## Commands
 
-- `transcribe run AUDIO… [--profile meeting|note] [--asr …] [--language es] [--correct]
+- `scribe run AUDIO… [--profile meeting|note] [--asr …] [--language es] [--correct]
   [--translate LANG] [--minutes] [--out DIR] [--attendees "A, B"] [--json]
   [--no-wait | --collect ID]`
   `--no-save`: everything to stdout, no file or voice saved, and the audio's name stays out
   of the progress and the journal (other jobs do log the file name).
-- `transcribe correct JSON… [--minutes|--only-minutes] [--no-correct] [--translate LANG]
+- `scribe correct JSON… [--minutes|--only-minutes] [--no-correct] [--translate LANG]
   [--prompt-lang es|en]` (LLM only; `--no-correct` reuses the earlier correction)
-- `transcribe name JSON speaker_1=Name …` (names in one recording; saves the voice)
-- `transcribe voices [list|suggest|auto on/off|name|merge|link|promote|confirm|delete|
+- `scribe name JSON speaker_1=Name …` (names in one recording; saves the voice)
+- `scribe voices [list|suggest|auto on/off|name|merge|link|promote|confirm|delete|
   always|enroll AUDIO Name]`
-- `transcribe queue` (what the service holds); `transcribe cancel ID` (queued or running;
-  Ctrl-C on a waiting `run` does the same); `transcribe serve` (the daemon)
+- `scribe queue` (what the service holds); `scribe cancel ID` (queued or running;
+  Ctrl-C on a waiting `run` does the same); `scribe serve` (the daemon)
 
 ## Measured decisions (Oct 2026)
 
@@ -211,8 +209,8 @@ stateless service, voices scoped per project — but each piece exists elsewhere
   they list or print real voice libraries: to test, use synthetic libraries.
 - **Voice prints = biometric data (GDPR art. 9), named or not**: only from people who have
   consented. Automatic saving is **off by default** and is turned on per project
-  (`transcribe voices auto on`) only where everyone speaking has consented. Without it, the
-  library only grows with `transcribe name` / `transcribe voices enroll`. Agents do not turn
+  (`scribe voices auto on`) only where everyone speaking has consented. Without it, the
+  library only grows with `scribe name` / `scribe voices enroll`. Agents do not turn
   automatic saving on or enrol voices on their own.
 - The service does not write outside its temporaries and does not read voice libraries:
   prints travel to the client, and the client compares and stores.
@@ -227,7 +225,7 @@ stateless service, voices scoped per project — but each piece exists elsewhere
 
 - Toolchain (Python 3.12, uv, ffmpeg) from Nix in `flake.nix`; packages from `uv.lock`
   (main) and `dicow/uv.lock` (DiCoW stage). Install: `uv sync --frozen` (DiCoW syncs itself
-  on first use). The command ends up in `.venv/bin/transcribe`; to use it from other
+  on first use). The command ends up in `.venv/bin/scribe`; to use it from other
   folders, link it into the PATH (the client does not need the devShell).
 - `scripts/service.sh` starts the daemon with the full environment: it loads `.env.local`
   and enters the devShell with `nix develop` if needed. Without Nix, it uses the toolchain

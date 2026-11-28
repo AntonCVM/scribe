@@ -1,5 +1,5 @@
 {
-  description = "transcribe-service: toolchain (Python, uv, ffmpeg) for the local transcription service";
+  description = "scribe: toolchain (Python, uv, ffmpeg) for the local transcription service";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
