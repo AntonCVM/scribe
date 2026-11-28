@@ -2,6 +2,7 @@
 name = "scribe"
 version = "0.1.0"
 description = "Local transcription service: who said what, minutes and known voices, 100 % on this machine"
+license = "MIT"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   # NeMo from GitHub: 3.0.0 on PyPI cannot load Nemotron-3-Diarization

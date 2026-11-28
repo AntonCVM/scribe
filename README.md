@@ -176,3 +176,9 @@ the attendee lists.
 ```sh
 ./scripts/check.sh    # lint, format and tests (no GPU)
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE). It covers this code only: the models it downloads
+(Canary-1B-v2, Nemotron-3-Diarization, TitaNet-L, DiCoW) and NeMo come under their own
+licenses.
