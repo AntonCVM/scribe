@@ -340,12 +340,13 @@ def metadata(j, d):
 # --- LLM stage -------------------------------------------------------------------------------
 
 
-def llm_stage(stems, docs, args, correct, minutes):
+def llm_stage(stems, docs, args, correct, minutes, ephemeral=False):
     """Shared glossary → correction → translation → minutes for a batch of transcripts, in a
     single job (one LLM load). `docs` (dicts shaped like a saved JSON) get `corrected_turns`,
     `glossary` and `translations` in place; translation and minutes start from the correction
     if there is one. Returns (the proposed glossary, or None if a reviewed one was used; the
-    minutes of each doc as Markdown, or None)."""
+    minutes of each doc as Markdown, or None). `ephemeral`: the service is not told the
+    names (it logs its progress per file)."""
     target = args.translate
     seed = [s.strip() for s in (args.glossary or "").split(",") if s.strip()]
     reviewed = args.glossary_file
@@ -363,7 +364,10 @@ def llm_stage(stems, docs, args, correct, minutes):
     languages = {d.get("language") or "es" for d in docs}
     prompt_lang = args.prompt_lang or ("es" if languages == {"es"} else "en")
     repeated = len(set(stems)) < len(stems)
-    keys = [f"{i}-{s}" if repeated else s for i, s in enumerate(stems)]
+    keys = [
+        f"audio-{i + 1}" if ephemeral else f"{i}-{s}" if repeated else s
+        for i, s in enumerate(stems)
+    ]
     res = job(
         "llm",
         {
@@ -526,7 +530,7 @@ def to_stdout(results, display, args, libs, read_only, llm):
         docs.append(plain_doc({**r, "audio": shown}, names))
     minutes = [None] * len(docs)
     if docs and llm:
-        _, minutes = llm_stage(stems, docs, args, args.correct, args.minutes)
+        _, minutes = llm_stage(stems, docs, args, args.correct, args.minutes, ephemeral=True)
     many = len(docs) > 1
     for i, (s, d, m) in enumerate(zip(stems, docs, minutes, strict=True)):
         text = render_doc(s, d, m, fmt, args.translate)

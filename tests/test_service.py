@@ -185,7 +185,10 @@ class WithService(ServiceFixture):
         self.assertEqual((d["profile"], d["language"]), ("note", "es"))
         self.assertEqual(d["turns"][0]["text"], "hola qué tal")
 
+        sent = []
+
         def fake_correct(turns_by_file, model, seed, auto, lang):
+            sent.extend(turns_by_file)
             return {
                 k: [dict(t, text="Hola, ¿qué tal?") for t in v] for k, v in turns_by_file.items()
             }, []
@@ -202,6 +205,7 @@ class WithService(ServiceFixture):
             self.assertEqual(out.strip(), "Hola, ¿qué tal?")  # the correction, in memory
             out, _ = self.run_cli("meeting", "meeting.m4a", "-o", "-", "-cm")
         self.assertTrue(out.startswith("# Acta: meeting"))  # the most finished: the minutes
+        self.assertEqual(sent, ["audio-1", "audio-1"])  # the service is never told the name
         self.assertIn("Hola, ¿qué tal?", out)  # written from the correction
         self.assertEqual([p.name for p in self.project.iterdir()], ["meeting.m4a"])
 

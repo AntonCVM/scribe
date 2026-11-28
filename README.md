@@ -126,7 +126,9 @@ it by default, and it suits a public video or someone else's audio.
 
 `-l auto` (the default) detects the language of each recording from a few stretches of
 speech (AmberNet, 107 languages; for a note, one of Canary's 25). It may fail on very short
-audio or mixed languages: `-l es` forces it. The detected language is shown in the progress
+audio or mixed languages: `-l es` forces it (and skips the detection). Catalan and Galician
+count as Spanish, since the identifier mistakes Spanish from Spain for them: audio really in
+those needs `-l ca` / `-l gl`. The detected language is shown in the progress
 and stored in the JSON.
 
 The LLM prompts are in Spanish for Spanish audio and switch to the language-neutral English

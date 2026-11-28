@@ -38,6 +38,10 @@ DIAR_MODEL = "nvidia/Nemotron-3-Diarization"
 ASR_MODEL = "nvidia/canary-1b-v2"
 # Spoken language identification (VoxLingua107's 107 languages), for `language: auto`.
 LANGID_MODEL = "langid_ambernet"
+# AmberNet hears Spanish from Spain as Catalan or Galician (measured: on a SER radio clip,
+# `es` never above 0.22, ca/gl up to 0.93 per stretch): their probability counts as Spanish.
+# Audio really in Catalan or Galician needs `-l ca` / `-l gl`.
+LANGID_FOLD = {"ca": "es", "gl": "es"}
 # What Canary-1B-v2 transcribes: a note (always Canary) can only be heard as one of these.
 CANARY_LANGUAGES = frozenset(
     [
@@ -661,7 +665,10 @@ def detect_languages(wavs, diar, allowed):
             print(f"[language] {w.stem}: no speech to tell, es")
             continue
         total = total / total.sum()
-        ranked = sorted(zip(total.tolist(), labels, strict=True), reverse=True)
+        scores = {}
+        for p, c in zip(total.tolist(), labels, strict=True):
+            scores[LANGID_FOLD.get(c, c)] = scores.get(LANGID_FOLD.get(c, c), 0.0) + p
+        ranked = sorted(((p, c) for c, p in scores.items()), reverse=True)
         ok = [(p, c) for p, c in ranked if allowed.get(w) is None or c in allowed[w]]
         p, code = ok[0] if ok else (0.0, "es")
         heard = f"; heard {ranked[0][1]} ({ranked[0][0]:.2f})" if ranked[0][1] != code else ""
