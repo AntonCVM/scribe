@@ -57,7 +57,9 @@ slot on the GPU (asking for another frees the previous one).
 3. **Language** (`-l auto`, the default): `langid_ambernet` (NeMo, VoxLingua107) over up to
    four ≤10 s stretches of speech, probabilities averaged; restricted to Canary's 25
    languages unless the audio goes to DiCoW. Kept outside the single model slot (it is
-   small), so it does not evict Canary between notes.
+   small), so it does not evict Canary between notes. Catalan and Galician count as Spanish
+   (`LANGID_FOLD`): AmberNet mistakes Spanish from Spain for them (measured on a SER clip,
+   `es` ≤0.22 per stretch), so audio really in those needs `-l ca` / `-l gl`.
 4. **Voice prints** (if the client has someone to compare with, or automatic saving):
    TitaNet-L over the stretches where each speaker is alone, in chunks of ≤10 s up to 90 s;
    duration-weighted mean, dropping chunks that look <0.4 like the mean of the rest.
