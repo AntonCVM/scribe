@@ -37,7 +37,13 @@ from scribe.voices import MODEL as PRINT_MODEL
 DIAR_MODEL = "nvidia/Nemotron-3-Diarization"
 ASR_MODEL = "nvidia/canary-1b-v2"
 
-ROOT = Path(__file__).resolve().parents[2]  # repo root (dicow/ lives here)
+# The DiCoW stage's project (pyproject.toml, uv.lock, dicow_batch.py) and the environment uv
+# keeps for it. From a checkout, `dicow/` and its `.venv`; installed, the packaged wrapper
+# points them at the store and at ~/.local/share/scribe (nix/scribe-service.sh).
+DICOW = Path(
+    os.environ.get("SCRIBE_DICOW_PROJECT") or Path(__file__).resolve().parents[2] / "dicow"
+)
+DICOW_ENV = os.environ.get("SCRIBE_DICOW_ENV")
 
 # Progress. The service replaces this module-level `print` to forward it to clients.
 print = functools.partial(print, flush=True)
@@ -432,12 +438,19 @@ def transcribe_dicow(wavs, diar, language, tmp):
     ]
     manifest = Path(tmp) / "dicow-manifest.json"
     manifest.write_text(json.dumps({"items": items}, ensure_ascii=False))
+    # Its own environment, never the service's: neither the active venv nor the one uv was
+    # told to use for the main project.
+    env = {
+        k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")
+    }
+    if DICOW_ENV:
+        env["UV_PROJECT_ENVIRONMENT"] = DICOW_ENV
     process = subprocess.Popen(
-        ["uv", "run", "--frozen", "--project", str(ROOT / "dicow"),
-         "python", str(ROOT / "dicow" / "dicow_batch.py"), str(manifest)],
+        ["uv", "run", "--frozen", "--project", str(DICOW),
+         "python", str(DICOW / "dicow_batch.py"), str(manifest)],
         stdout=subprocess.PIPE,
         text=True,
-        env={k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"},  # uses dicow/.venv
+        env=env,
         start_new_session=True,  # its own process group, to stop uv and its Python together
     )  # fmt: skip
     _children.add(process)

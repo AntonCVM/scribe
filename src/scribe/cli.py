@@ -39,7 +39,11 @@ from pathlib import Path
 
 from scribe import protocol, render, voices
 
-ROOT = Path(__file__).resolve().parents[2]
+# What starts the service when nothing answers on this machine's socket. Installed, the
+# package's wrapper (nix/scribe-service.sh) sets it; from a checkout, the repo's script.
+SERVICE = os.environ.get("SCRIBE_SERVICE_CMD") or str(
+    Path(__file__).resolve().parents[2] / "scripts" / "service.sh"
+)
 
 
 def note(*args):
@@ -64,7 +68,7 @@ def call(method, path, body=None):
 def start_service():
     """Launch the service as a transient user unit (logs in the journal); without systemd,
     as a detached process."""
-    script = str(ROOT / "scripts" / "service.sh")
+    script = SERVICE
     note("[service] not running: starting it")
     if shutil.which("systemd-run"):
         command = ["systemd-run", "--user", "--unit=scribe", "--collect", "--quiet"]
@@ -102,7 +106,7 @@ def ensure_service(wait=180):
                 if time.time() > limit:
                     raise SystemExit(
                         "The service does not start. Check `journalctl --user -u scribe` or "
-                        f"run it by hand to see the error: {ROOT / 'scripts' / 'service.sh'}"
+                        f"run it by hand to see the error: {SERVICE}"
                     ) from None
                 time.sleep(0.5)
     if status != 200:
@@ -577,6 +581,16 @@ def cmd_queue(ap, args):
         print(f"{j['id']}  {j['type']:<12} {j['state']:<10} {j['seconds']} s{who}")
 
 
+def cmd_setup(ap, args):
+    if not os.environ.get("SCRIBE_SERVICE_CMD"):
+        raise SystemExit(
+            "From a checkout the environments are the repo's: `uv sync --frozen` (DiCoW's "
+            "syncs itself on first use)."
+        )
+    # The packaged wrapper: syncs both environments from the locks and exits.
+    os.execv(SERVICE, [SERVICE, "--setup"])
+
+
 def cmd_serve(ap, args):
     from scribe import service
 
@@ -937,6 +951,16 @@ def build_parser():
     p.add_argument("id", help="as shown by `scribe queue` or `run --no-wait`")
     p.set_defaults(func=cmd_cancel)
     p = sub.add_parser(
+        "setup",
+        help="prepare the models' environments (several GB, once; the service does it too)",
+        description="Install the Python packages the service needs (PyTorch, NeMo, the DiCoW "
+        "stage) from the locked versions, into ~/.local/share/scribe. The service does it by "
+        "itself when they are missing or out of date; this does it now, where you can see it. "
+        "Reuses uv's cache: what was already downloaded is not downloaded again.",
+    )
+    p.set_defaults(func=cmd_setup)
+
+    p = sub.add_parser(
         "serve",
         help="run the service (normally started on demand)",
         description="Serve on this user's Unix socket and, with --listen or SCRIBE_LISTEN, "
@@ -957,6 +981,10 @@ def build_parser():
 
 def main():
     ap = build_parser()
+    if sys.argv[1:] == ["__commands"]:  # for the completion and the man page
+        (sub,) = (a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+        print("\n".join(sub.choices))
+        return
     args = ap.parse_args()
     args.func(ap, args)
 

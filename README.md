@@ -28,6 +28,23 @@ With Nix + direnv, entering the folder is enough (`direnv allow` after reviewing
 
 ## Installation
 
+### With Nix
+
+The flake exports the package (`packages.x86_64-linux.scribe`, and `overlays.default`). It
+brings the command, the service, Python, uv and ffmpeg; the heavy Python packages (PyTorch,
+NeMo, the DiCoW stage) uv installs from the locks into `~/.local/share/scribe`, once:
+
+```sh
+nix profile install github:AntonCVM/scribe   # or as an input of your own flake
+scribe setup                                  # several GB; the service would do it anyway
+```
+
+The service is `libexec/scribe-service` in the package: run it from a systemd user socket
+(`ListenStream=%t/scribe/service.sock`) and it starts with the first job, or let the client
+start it. `VOICE_MODELS_DIR` defaults to `~/.local/share/scribe/models`.
+
+### From a checkout
+
 ```sh
 uv sync --frozen
 cp .env.local.example .env.local   # optional: where to keep the models

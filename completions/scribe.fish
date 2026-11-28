@@ -1,6 +1,6 @@
 # Completions for `scribe`. Candidates when naming or linking a voice come ordered by
 # voice similarity (and then by the attendee lists): hence -k, no re-sorting.
-set -l commands run correct name voices queue cancel serve
+set -l commands run correct name voices queue cancel setup serve
 set -l actions list suggest auto name merge link promote confirm delete always enroll
 
 function __scribe_voices_args
@@ -25,6 +25,7 @@ complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a name -d "Na
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a voices -d "Saved voices"
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a queue -d "What the service is doing"
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a cancel -d "Cancel a job"
+complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a setup -d "Prepare the models' environments"
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a serve -d "Run the service"
 complete -c scribe -n "__fish_seen_subcommand_from cancel" \
     -a "(scribe queue 2>/dev/null | string match -r '^[0-9a-f]{8}')"
