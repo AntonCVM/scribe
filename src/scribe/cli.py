@@ -3,28 +3,28 @@
 The service (`service.py`) computes and returns; here the caller's folder conventions are
 applied and the files are written:
 
-- `./output/` (or `--out`): `<name>.json`, `.md`, `.corrected.md`, `.<lang>.md`
-  (translation), `.minutes.md`.
+- `./output/` (or `-o DIR`): `<name>.json`, `.md`, `.corrected.md`, `.<lang>.md`
+  (translation), `.minutes.md`. With `-o -`, none of it: the result goes to stdout.
 - `./voices/library.json` (or `--voices`): this project's voices.
 - `~/.local/share/scribe/voices/`: voices shared between projects.
 - `./glossary.txt`, if present: this project's reviewed glossary.
 
 Standard library only: it starts instantly from any folder and without the models'
-environment. Progress goes to stderr; stdout carries only the result (paths, metadata with
-`--json`, or the text when nothing is saved).
+environment. Progress goes to stderr; stdout carries only the result (the text with `-o -`,
+metadata with `--meta-only`).
 
 The service is this machine's (started on demand) unless `SCRIBE_HOST` names another one
 (`host:port`, with a token in `SCRIBE_TOKEN` or `~/.config/scribe/token`). Either way the
 audio is uploaded with the job: the service never reads the client's disk.
 
-    scribe run AUDIO…        transcribe (meetings, calls, voice notes)
-    scribe correct JSON…     LLM stage on saved transcripts: correction, translation,
-                                 minutes
-    scribe name JSON a=B…    name the speakers of a recording
-    scribe voices …          saved voices: list, name, link, promote…
-    scribe queue             what the service is doing
-    scribe cancel ID         cancel a job, queued or running
-    scribe serve             the service itself (normally started on demand)
+    scribe note AUDIO…        a voice message: one voice, the text to stdout
+    scribe meeting AUDIO…     a conversation: who said what, into ./output
+    scribe refine JSON…       LLM stage on saved transcripts: correction, translation,
+                                  minutes
+    scribe label JSON a=B…    name the speakers of a recording
+    scribe voices …           saved voices: list, name, link, promote…
+    scribe queue | collect ID | cancel ID
+    scribe setup | serve      the service's environments; the service itself
 """
 
 import argparse
@@ -34,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -339,10 +340,12 @@ def metadata(j, d):
 # --- LLM stage -------------------------------------------------------------------------------
 
 
-def llm_stage(jsons, args, correct, minutes):
-    """Shared glossary → correction (`<name>.corrected.md`) → translation (`<name>.<lang>.md`)
-    → minutes (`<name>.minutes.md`) for a batch of saved transcripts, in a single job (one LLM
-    load). Translation and minutes start from the correction if there is one."""
+def llm_stage(stems, docs, args, correct, minutes):
+    """Shared glossary → correction → translation → minutes for a batch of transcripts, in a
+    single job (one LLM load). `docs` (dicts shaped like a saved JSON) get `corrected_turns`,
+    `glossary` and `translations` in place; translation and minutes start from the correction
+    if there is one. Returns (the proposed glossary, or None if a reviewed one was used; the
+    minutes of each doc as Markdown, or None)."""
     target = args.translate
     seed = [s.strip() for s in (args.glossary or "").split(",") if s.strip()]
     reviewed = args.glossary_file
@@ -351,27 +354,26 @@ def llm_stage(jsons, args, correct, minutes):
         note("[glossary] using ./glossary.txt (reviewed), no automatic extraction")
     if reviewed:  # reviewed glossary: used as is
         seed += [s.strip() for s in reviewed.read_text().splitlines() if s.strip()]
-    data = {j: json.loads(j.read_text()) for j in jsons}
     if not correct and not reviewed:  # translation and minutes: the earlier correction's glossary
-        for d in data.values():
+        for d in docs:
             seed += d.get("glossary") or []
         seed = list(dict.fromkeys(seed))
     # Prompts: the given language; otherwise Spanish for Spanish audio and the
     # language-neutral English ones for anything else.
-    languages = {d.get("language") or "es" for d in data.values()}
+    languages = {d.get("language") or "es" for d in docs}
     prompt_lang = args.prompt_lang or ("es" if languages == {"es"} else "en")
-    repeated = len({j.stem for j in jsons}) < len(jsons)
-    key = {j: f"{i}-{j.stem}" if repeated else j.stem for i, j in enumerate(jsons)}
+    repeated = len(set(stems)) < len(stems)
+    keys = [f"{i}-{s}" if repeated else s for i, s in enumerate(stems)]
     res = job(
         "llm",
         {
             "files": {
-                key[j]: {
+                k: {
                     "turns": d["turns"] if correct else d.get("corrected_turns") or d["turns"],
                     "names": d.get("names"),
                     "voices": d.get("voices"),
                 }
-                for j, d in data.items()
+                for k, d in zip(keys, docs, strict=True)
             },
             "seed": seed,
             "auto": not reviewed,
@@ -382,34 +384,57 @@ def llm_stage(jsons, args, correct, minutes):
             "prompt_lang": prompt_lang,
         },
     )
-    if correct:
-        for j, d in data.items():
-            d["corrected_turns"] = res["corrected"][key[j]]
+    title_lang = res.get("minutes_lang") or "en"
+    written = []
+    for k, s, d in zip(keys, stems, docs, strict=True):
+        if correct:
+            d["corrected_turns"] = res["corrected"][k]
             d["glossary"] = res["glossary"]
-            save_json(j, d)
-            write_markdowns(j, d)
+        if target:
+            d.setdefault("translations", {})[target] = res["translated"][k]
+        m = res["minutes"].get(k)
+        written.append(f"{render.minutes_title(s, title_lang)}\n\n{m}\n" if m else None)
+    return (res["glossary"] if correct and not reviewed else None), written
+
+
+def refine_files(jsons, args, correct, minutes):
+    """The LLM stage on saved transcripts: `<name>.corrected.md`, `<name>.<lang>.md`,
+    `<name>.minutes.md`, and the proposed glossary next to them."""
+    data = [json.loads(j.read_text()) for j in jsons]
+    proposal, written = llm_stage([j.stem for j in jsons], data, args, correct, minutes)
+    for j, d, m in zip(jsons, data, written, strict=True):
+        save_json(j, d)
+        write_markdowns(j, d)
+        if correct:
             note(f"[ok] {j.with_name(f'{j.stem}.corrected.md')}")
-        if not reviewed:  # a proposal to review by hand and leave as ./glossary.txt
-            g = jsons[0].with_name("glossary.txt")
-            g.write_text("\n".join(res["glossary"]) + "\n")
-            note(f"[ok] {g}")
-    if target:
-        for j, d in data.items():
-            d.setdefault("translations", {})[target] = res["translated"][key[j]]
-            save_json(j, d)
-            write_markdowns(j, d)
-            note(f"[ok] {j.with_name(f'{j.stem}.{target}.md')}")
-    for j in data:
-        if key[j] in res["minutes"]:
+        if args.translate:
+            note(f"[ok] {j.with_name(f'{j.stem}.{args.translate}.md')}")
+        if m:
             md = j.with_name(f"{j.stem}.minutes.md")
-            title = render.minutes_title(j.stem, res.get("minutes_lang") or "en")
-            md.write_text(f"{title}\n\n{res['minutes'][key[j]]}\n")
+            md.write_text(m)
             note(f"[ok] {md}")
+    if proposal is not None:  # a proposal to review by hand and leave as ./glossary.txt
+        g = jsons[0].with_name("glossary.txt")
+        g.write_text("\n".join(proposal) + "\n")
+        note(f"[ok] {g}")
 
 
 def llm_options(ap):
+    ap.add_argument(
+        "-c", "--correct", action="store_true", help="correct the transcript with the local LLM"
+    )
+    ap.add_argument(
+        "-t",
+        "--translate",
+        metavar="LANG",
+        type=language_code,
+        help="translate the transcript into LANG (en, fr, pt-BR…) → <name>.LANG.md; the "
+        "minutes are then written in LANG",
+    )
+    ap.add_argument("-m", "--minutes", action="store_true", help="write the minutes (local LLM)")
     ap.add_argument("--llm", help="Ollama model for the LLM stage (default: qwen3.8 q6)")
     ap.add_argument(
+        "-g",
         "--glossary",
         help="glossary seed: names and terms separated by commas (the LLM adds more)",
     )
@@ -425,13 +450,6 @@ def llm_options(ap):
         help="language of the LLM prompts: es (tuned for Spanish) or en (language-neutral, "
         "minutes in English). Default: es for Spanish audio, en otherwise",
     )
-    ap.add_argument(
-        "--translate",
-        metavar="LANG",
-        type=language_code,
-        help="also translate the transcript into LANG (en, fr, pt-BR…) → <name>.LANG.md; the "
-        "minutes are then written in LANG",
-    )
 
 
 def language_code(value):
@@ -440,119 +458,210 @@ def language_code(value):
     return value
 
 
-# --- scribe run ------------------------------------------------------------------------------
+def audio_language(value):
+    return value if value == "auto" else language_code(value)
 
 
-def cmd_run(ap, args):
-    if bool(args.audios) == bool(args.collect):
-        ap.error("pass audios, or --collect ID")
-    llm = args.correct or args.minutes or args.translate
-    if args.no_save and (args.out or llm):
-        ap.error(
-            "--no-save writes no files: it does not accept --out, --correct, --translate or "
-            "--minutes"
-        )
-    if args.no_wait and llm:
-        ap.error("--no-wait does not chain the LLM stage: use `scribe correct` afterwards")
-    for a in args.audios:
-        if not a.is_file():
-            ap.error(f"the audio does not exist: {a}")
+# --- scribe note / meeting -------------------------------------------------------------------
 
-    libs = Libraries(args.voices)
-    to_files = not args.no_save and (args.profile == "meeting" or args.out is not None)
-    # Without saving, known voices are still recognised (read-only) to put names.
-    read_only = {**libs.local, "auto": False}
-    compare = (
-        bool(voices.candidates(read_only, libs.shared))
-        if args.no_save
-        else (to_files and libs.has_someone_to_compare())
-    )
-    if args.collect:
-        m = collect(args.collect)
-        if m.get("state") in ("queued", "running"):
-            raise SystemExit(f"Job {args.collect} is still {m['state']}.")
-        result = _final(m, args.collect)
-        # What the job was submitted as decides, not this command's defaults: a --no-save job
-        # stays without files, and a note is not saved as a meeting.
-        if any(r.get("ephemeral") for r in result["audios"]):
-            args.no_save = True
-        to_files = not args.no_save and (
-            args.out is not None or any(r.get("profile") == "meeting" for r in result["audios"])
-        )
-    else:
-        ensure_service()
-        params = {
-            "audios": [
-                # `ref`: how the result names the audio. A saved transcript remembers where its
-                # audio is (to name voices later); an ephemeral one, only its file name.
-                {
-                    "upload": send_audio(a, ephemeral=args.no_save),
-                    "ref": a.name if args.no_save else str(a.resolve()),
-                }
-                for a in args.audios
-            ],
-            "profile": args.profile,
-            "asr": args.asr,
-            "language": args.language,
-            "prints": compare and not args.no_voices,
-            "ephemeral": args.no_save,
-        }
-        if args.no_wait:
-            print(job("transcribe", params, wait=False))
-            return
-        result = job("transcribe", params)
+STDIN = "-"
 
-    attendees = [s.strip() for s in (args.attendees or "").split(",") if s.strip()]
-    out = (args.out or Path("output")).resolve()  # the voices remember this path
+
+def stage_stdin():
+    """Copy standard input to a private temporary file (an upload needs its length first);
+    the caller deletes it."""
+    if sys.stdin.isatty():
+        raise SystemExit("`-` reads the audio from standard input, and nothing is piped in.")
+    fd, name = tempfile.mkstemp(prefix="scribe-stdin-", dir=os.environ.get("XDG_RUNTIME_DIR"))
+    with os.fdopen(fd, "wb") as f:
+        shutil.copyfileobj(sys.stdin.buffer, f)
+    return Path(name)
+
+
+def plain_doc(r, names=None, voices_=None):
+    """A transcription result shaped like a saved JSON, kept only in memory."""
+    return {
+        "audio": r["audio"],
+        "asr": r["asr"],
+        "profile": r["profile"],
+        "language": r["language"],
+        "duration": r["duration"],
+        "segments": r["segments"],
+        "names": names or {},
+        "voices": voices_ or {},
+        "words": r["words"],
+        "turns": r["turns"],
+    }
+
+
+def render_doc(stem, d, minutes, fmt, target):
+    """The most finished thing there is for one recording: the minutes, else the translation,
+    else the correction, else the transcript."""
+    if fmt == "json":
+        return json.dumps({**d, "minutes": minutes} if minutes else d, ensure_ascii=False)
+    if minutes:
+        return minutes.rstrip("\n")
+    turns = (d.get("translations") or {}).get(target) or d.get("corrected_turns") or d["turns"]
+    if fmt == "md":
+        return render.to_markdown(stem, turns, d["names"], d["voices"]).rstrip("\n")
+    if d["profile"] == "note" or len({t["speaker"] for t in turns}) < 2:
+        return render.plain_text(turns)
+    lab = render.labels(turns, d["names"], d["voices"])
+    return "\n".join(f"{lab[t['speaker']]}: {t['text']}" for t in turns)
+
+
+def to_stdout(results, display, args, libs, read_only, llm):
+    """`-o -`: everything to standard output, nothing written and no voice saved."""
+    fmt = args.format or ("text" if results[0].get("profile") == "note" else "md")
+    stems, docs, failures = [], [], 0
+    for r, shown in zip(results, display, strict=True):
+        if "error" in r:
+            note(f"[error] {shown}: {r['error']}")
+            failures += 1
+            continue
+        names = {}
+        if r["prints"]:  # known voices put names, read-only
+            names = voices.recognize(read_only, libs.shared, r["prints"], "")["names"]
+        stems.append(Path(shown).stem)
+        docs.append(plain_doc({**r, "audio": shown}, names))
+    minutes = [None] * len(docs)
+    if docs and llm:
+        _, minutes = llm_stage(stems, docs, args, args.correct, args.minutes)
+    many = len(docs) > 1
+    for i, (s, d, m) in enumerate(zip(stems, docs, minutes, strict=True)):
+        text = render_doc(s, d, m, fmt, args.translate)
+        if fmt == "text" and many:
+            text = f"==> {s} <==\n{text}"
+        print(("\n" if i and fmt != "json" else "") + text, flush=True)
+    return failures
+
+
+def to_files(results, out, args, libs, llm):
+    """The usual: `<out>/<name>.json` and `.md` (+ the LLM stage), voices recognised and,
+    where it is on, saved."""
+    attendees = [s.strip() for s in (getattr(args, "attendees", None) or "").split(",")]
+    attendees = [a for a in attendees if a]
     jsons, metas, failures = [], [], 0
-    for r in result["audios"]:
+    for r in results:
         if "error" in r:
             note(f"[error] {r['audio']}: {r['error']}")
             failures += 1
-        elif not to_files:
-            if args.json:
-                metas.append(
-                    {
-                        "audio": r["audio"],
-                        "duration_s": r["duration"],
-                        "speakers": len({t["speaker"] for t in r["turns"]}),
-                        "turns": len(r["turns"]),
-                        "words": sum(len(t["text"].split()) for t in r["turns"]),
-                    }
-                )
-            elif r["profile"] == "note":
-                print(render.plain_text(r["turns"]))
-            else:
-                names = (
-                    voices.recognize(read_only, libs.shared, r["prints"], "")["names"]
-                    if r["prints"]
-                    else {}
-                )
-                print(render.to_markdown(Path(r["audio"]).stem, r["turns"], names))
-        else:
-            out.mkdir(parents=True, exist_ok=True)
-            j, d = save_transcript(r, out, libs, attendees, quiet=args.json)
-            jsons.append(j)
-            metas.append(metadata(j, d))
-            note(f"[ok] {j.with_suffix('.md')}")
+            continue
+        out.mkdir(parents=True, exist_ok=True)
+        j, d = save_transcript(r, out, libs, attendees, quiet=args.meta_only)
+        jsons.append(j)
+        metas.append(metadata(j, d))
+        note(f"[ok] {j.with_suffix('.md')}")
     if libs.changed:
         if expired := voices.purge(libs.local):
             note(f"[voices] {expired} unnamed voices expired and deleted")
         libs.save()
     if jsons and llm:
-        llm_stage(jsons, args, args.correct, args.minutes)
-    if args.json:
+        refine_files(jsons, args, args.correct, args.minutes)
+    if args.meta_only:
         print(json.dumps({"files": metas, "failed": failures}, ensure_ascii=False, indent=1))
+    return failures
+
+
+def check_output_options(ap, args, stdout):
+    if stdout and args.meta_only:
+        ap.error("--meta-only prints the metadata of written files: with -o -, use --format json")
+    if not stdout and args.format:
+        ap.error("--format is for -o - (the files are always .json and .md)")
+
+
+def cmd_transcribe(ap, args):
+    out = args.out or (STDIN if args.profile == "note" else "output")
+    stdout = out == STDIN
+    check_output_options(ap, args, stdout)
+    llm = args.correct or args.minutes or args.translate
+    if args.no_wait and llm:
+        ap.error("--no-wait does not chain the LLM stage: use `scribe refine` afterwards")
+    if args.audios.count(STDIN) > 1:
+        ap.error("only one audio can come from standard input")
+    for a in args.audios:
+        if a != STDIN and not Path(a).is_file():
+            ap.error(f"the audio does not exist: {a}")
+
+    libs = Libraries(args.voices)
+    # Without saving, known voices are still recognised (read-only) to put names.
+    read_only = {**libs.local, "auto": False}
+    if args.no_voices:
+        prints = False
+    elif stdout:  # names only show where there are several speakers
+        prints = args.profile == "meeting" and bool(voices.candidates(read_only, libs.shared))
+    else:
+        prints = libs.has_someone_to_compare()
+
+    ensure_service()
+    staged = stage_stdin() if STDIN in args.audios else None
+    try:
+        audios = []
+        for a in args.audios:
+            path = staged if a == STDIN else Path(a)
+            # `ref`: how the result names the audio. A saved transcript remembers where its
+            # audio is (to name voices later); one to stdout tells the service no name at all.
+            if stdout:
+                ref = f"audio{path.suffix}" if a != STDIN else "audio"
+            else:
+                ref = "stdin" if a == STDIN else str(path.resolve())
+            audios.append({"upload": send_audio(path, ephemeral=stdout), "ref": ref})
+    finally:
+        if staged:
+            staged.unlink(missing_ok=True)
+    params = {
+        "audios": audios,
+        "profile": args.profile,
+        "asr": getattr(args, "asr", None) or "canary",
+        "language": args.language,
+        "prints": prints,
+        "ephemeral": stdout,
+    }
+    if args.no_wait:
+        print(job("transcribe", params, wait=False))
+        return
+    results = job("transcribe", params)["audios"]
+    if stdout:
+        display = ["stdin" if a == STDIN else Path(a).name for a in args.audios]
+        failures = to_stdout(results, display, args, libs, read_only, llm)
+    else:
+        failures = to_files(results, Path(out).resolve(), args, libs, llm)
     if failures:
         sys.exit(1)
 
 
-def cmd_correct(ap, args):
-    correct = not (args.no_correct or args.only_minutes)
-    minutes = args.minutes or args.only_minutes
-    if not (correct or minutes or args.translate):
-        ap.error("--no-correct leaves nothing to do: add --translate or --minutes")
-    llm_stage(args.jsons, args, correct, minutes)
+def cmd_collect(ap, args):
+    m = collect(args.id)
+    if m.get("state") in ("queued", "running"):
+        raise SystemExit(f"Job {args.id} is still {m['state']}.")
+    results = _final(m, args.id)["audios"]
+    # How the job was submitted decides: one sent to stdout stays without files.
+    ephemeral = any(r.get("ephemeral") for r in results)
+    if ephemeral and args.out not in (None, STDIN):  # collected already: do not lose it
+        note(f"[collect] {args.id} was sent with -o -: to stdout, not to {args.out}")
+        args.out = STDIN
+    out = args.out or (STDIN if ephemeral else "output")
+    stdout = out == STDIN
+    check_output_options(ap, args, stdout)
+    args.correct = args.minutes = args.translate = None
+    libs = Libraries(args.voices)
+    if stdout:
+        read_only = {**libs.local, "auto": False}
+        display = [r.get("audio") or "audio" for r in results]
+        failures = to_stdout(results, display, args, libs, read_only, llm=False)
+    else:
+        failures = to_files(results, Path(out).resolve(), args, libs, llm=False)
+    if failures:
+        sys.exit(1)
+
+
+def cmd_refine(ap, args):
+    if not (args.correct or args.minutes or args.translate):
+        ap.error("nothing to do: pass -c/--correct, -t/--translate LANG and/or -m/--minutes")
+    for j in args.jsons:
+        if not j.is_file():
+            ap.error(f"the transcript does not exist: {j}")
+    refine_files(args.jsons, args, args.correct, args.minutes)
 
 
 def cmd_cancel(ap, args):
@@ -600,7 +709,7 @@ def cmd_serve(ap, args):
         ap.error(str(e))
 
 
-# --- scribe name -----------------------------------------------------------------------------
+# --- scribe label ----------------------------------------------------------------------------
 
 
 def _prints_from_service(audio, segments, speakers):
@@ -611,7 +720,7 @@ def _prints_from_service(audio, segments, speakers):
     )["prints"]
 
 
-def cmd_name(ap, args):
+def cmd_label(ap, args):
     j = args.json.resolve()
     d = json.loads(j.read_text())
     assignments = dict(a.split("=", 1) for a in args.assignments)
@@ -622,7 +731,7 @@ def cmd_name(ap, args):
     d.setdefault("names", {}).update(assignments)
     d.setdefault("voices", {})
 
-    if not args.no_save:
+    if not args.no_voices:
         libs = Libraries(args.voices)
         mapping, sources = {}, set()
         # Whoever has no saved voice yet (library without automatic saving, or an expired
@@ -829,6 +938,66 @@ def _voices_dir(ap):
     ap.add_argument("--voices", type=Path, help="project voices folder (default ./voices)")
 
 
+def _output_options(ap, default):
+    ap.add_argument(
+        "-o",
+        "--out",
+        metavar="DIR",
+        help=f"output folder, or - for standard output (default {default}). To stdout nothing "
+        "is written and no voice is saved, and the audio's name stays out of the service log",
+    )
+    ap.add_argument(
+        "-f",
+        "--format",
+        choices=["text", "md", "json"],
+        help="with -o -: text (default for a note), md (default for a meeting: speakers and "
+        "times) or json (the whole result, one line per audio). What comes out is the most "
+        "finished thing asked for: minutes, else translation, else correction, else transcript",
+    )
+    ap.add_argument(
+        "--meta-only",
+        action="store_true",
+        help="print only metadata of the written files as JSON, never their content (for "
+        "agents and scripts that must not read the transcript)",
+    )
+
+
+def _transcribe_parser(sub, profile, help_, description, out_default):
+    p = sub.add_parser(profile, help=help_, description=description)
+    p.add_argument(
+        "audios",
+        nargs="+",
+        metavar="AUDIO",
+        help="input audio (m4a, mp3, ogg, opus, wav, a video…); - reads it from standard input",
+    )
+    _output_options(p, out_default)
+    p.add_argument(
+        "-l",
+        "--language",
+        type=audio_language,
+        default="auto",
+        help="language of the audio (es, en, fr…); default auto: detected from the audio",
+    )
+    if profile == "meeting":
+        p.add_argument(
+            "--asr",
+            choices=["dicow", "canary"],
+            default="dicow",
+            help="dicow: better with overlaps (default); canary: more readable on clean audio",
+        )
+    llm_options(p)
+    _voices_dir(p)
+    p.add_argument("--no-voices", action="store_true", help="neither recognise nor save voices")
+    if profile == "meeting":
+        p.add_argument(
+            "--attendees", help="who was there, comma-separated: candidates when naming voices"
+        )
+    p.add_argument(
+        "--no-wait", action="store_true", help="queue and exit; prints the id for `collect`"
+    )
+    p.set_defaults(func=cmd_transcribe, profile=profile)
+
+
 def build_parser():
     ap = argparse.ArgumentParser(
         prog="scribe",
@@ -836,82 +1005,58 @@ def build_parser():
     )
     sub = ap.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("run", help="transcribe audio files")
-    p.add_argument("audios", type=Path, nargs="*", help="input audio (m4a, mp3, wav…)")
-    p.add_argument("--out", type=Path, help="output folder (default ./output)")
-    p.add_argument(
-        "--profile",
-        choices=["meeting", "note"],
-        default="meeting",
-        help="meeting: several voices (meetings, calls). note: one person's voice message, "
-        "fast; without --out the text goes to stdout and nothing is saved",
+    _transcribe_parser(
+        sub,
+        "note",
+        "transcribe a voice message: one voice, fast, the text to stdout",
+        "Transcribe audio where one person speaks (a voice message, a dictation): no "
+        "speaker separation, and the model stays loaded for the next one. The text goes to "
+        "standard output and nothing is saved, unless -o DIR.",
+        "-",
     )
-    p.add_argument(
-        "--asr",
-        choices=["dicow", "canary"],
-        default="dicow",
-        help="dicow: better with overlaps (default); canary: more readable on clean audio",
+    _transcribe_parser(
+        sub,
+        "meeting",
+        "transcribe a conversation: who said what (meetings, calls, interviews)",
+        "Transcribe audio with several speakers, telling them apart and recognising known "
+        "voices. Writes <name>.json and <name>.md into ./output (or -o DIR; -o - for "
+        "standard output), and with -c/-t/-m the correction, translation and minutes.",
+        "./output",
     )
-    p.add_argument("--language", default="es", help="language of the audio (default es)")
-    p.add_argument("--correct", action="store_true", help="then correct with the local LLM")
-    p.add_argument("--minutes", action="store_true", help="then write the minutes (local LLM)")
-    llm_options(p)
-    _voices_dir(p)
-    p.add_argument("--no-voices", action="store_true", help="neither recognise nor save voices")
-    p.add_argument(
-        "--attendees", help="who was there, comma-separated: candidates when naming voices"
-    )
-    p.add_argument(
-        "--json", action="store_true", help="to stdout, only metadata as JSON (no content)"
-    )
-    p.add_argument("--no-wait", action="store_true", help="queue and exit; prints the job id")
-    p.add_argument("--collect", metavar="ID", help="collect the result of a --no-wait job")
-    p.add_argument(
-        "--no-save",
-        action="store_true",
-        help="leave no trace: the transcript goes to stdout and no file is written, no voice "
-        "saved, and the audio's name stays out of the service log (e.g. a public video)",
-    )
-    p.set_defaults(func=cmd_run)
 
     p = sub.add_parser(
-        "correct", help="LLM stage on saved transcripts: correction, translation, minutes"
+        "refine",
+        help="LLM stage on saved transcripts: correction, translation, minutes",
+        description="Run the local LLM on transcripts already saved by `meeting` (or `note "
+        "-o DIR`). Translation and minutes start from the earlier correction if there is one.",
     )
-    p.add_argument("jsons", type=Path, nargs="+", help="output/<name>.json from `run`")
-    p.add_argument("--minutes", action="store_true", help="also write the minutes")
-    p.add_argument(
-        "--no-correct",
-        action="store_true",
-        help="do not correct again: translate or write minutes from the existing correction",
-    )
-    p.add_argument(
-        "--only-minutes", action="store_true", help="only the minutes (= --no-correct --minutes)"
-    )
+    p.add_argument("jsons", type=Path, nargs="+", metavar="JSON", help="output/<name>.json")
     llm_options(p)
-    p.set_defaults(func=cmd_correct)
+    p.set_defaults(func=cmd_refine)
 
     p = sub.add_parser(
-        "name",
+        "label",
         help="name the speakers of a recording and save their voice (with their consent)",
     )
-    p.add_argument("json", type=Path, help="output/<name>.json from `run`")
+    p.add_argument("json", type=Path, help="output/<name>.json")
     p.add_argument("assignments", nargs="+", help='speaker_1=Ana "speaker_3=Luis Pérez"')
     p.add_argument("--audio", type=Path, help="original audio, if the JSON's path is gone")
     _voices_dir(p)
     p.add_argument(
-        "--no-save",
+        "--no-voices",
         action="store_true",
         help="only rename this recording, without touching the voice library",
     )
     p.add_argument("--force", action="store_true", help="save even if it looks little alike")
-    p.set_defaults(func=cmd_name)
+    p.set_defaults(func=cmd_label)
 
     p = sub.add_parser("voices", help="saved voices: list, name, link, promote…")
     _voices_dir(p)
     p.add_argument(
         "--force", action="store_true", help="go on even if the voices look little alike"
     )
-    actions = p.add_subparsers(dest="action")
+    public = "list suggest auto name merge link promote confirm delete always enroll"
+    actions = p.add_subparsers(dest="action", metavar="{" + ",".join(public.split()) + "}")
     actions.add_parser("list", help="project and shared voices (default)")
     actions.add_parser("suggest", help="proposals to link, merge, confirm or promote")
     a = actions.add_parser("auto", help="automatic saving of voices in this project")
@@ -939,7 +1084,8 @@ def build_parser():
     a.add_argument("audio", type=Path)
     a.add_argument("name")
     a.add_argument("--shared", action="store_true", help="and move it up to the shared catalogue")
-    actions.add_parser("_voices")  # for completion
+    # For the completion: not in the help (no `help=`, and left out of the metavar).
+    actions.add_parser("_voices")
     a = actions.add_parser("_candidates")
     a.add_argument("voice")
     a.add_argument("--shared", action="store_true")
@@ -947,8 +1093,21 @@ def build_parser():
 
     p = sub.add_parser("queue", help="what the service has queued or running")
     p.set_defaults(func=cmd_queue)
+    p = sub.add_parser(
+        "collect",
+        help="collect the result of a --no-wait job",
+        description="Collect a job sent with --no-wait: written as it was asked for (files, "
+        "or standard output if it was sent with -o -). Uncollected results expire in an hour.",
+    )
+    p.add_argument("id", help="as printed by --no-wait or shown by `scribe queue`")
+    _output_options(p, "./output, or - if it was sent so")
+    _voices_dir(p)
+    p.add_argument(
+        "--attendees", help="who was there, comma-separated: candidates when naming voices"
+    )
+    p.set_defaults(func=cmd_collect)
     p = sub.add_parser("cancel", help="cancel a job, queued or running")
-    p.add_argument("id", help="as shown by `scribe queue` or `run --no-wait`")
+    p.add_argument("id", help="as shown by `scribe queue` or printed by --no-wait")
     p.set_defaults(func=cmd_cancel)
     p = sub.add_parser(
         "setup",

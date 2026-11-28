@@ -33,7 +33,8 @@ def fake_batch(items, tmp):
                 "audio": it["audio"],
                 "asr": it["asr"],
                 "profile": it["profile"],
-                "language": it["language"],
+                # `auto` stands for the detection: this fake always "hears" Spanish
+                "language": "es" if it["language"] == "auto" else it["language"],
                 "duration": 12.0,
                 "segments": [] if is_note else [{"start": 0.0, "end": 5.0, "speaker": "speaker_0"}],
                 "words": [],
@@ -61,6 +62,7 @@ class ServiceFixture(unittest.TestCase):
             "SCRIBE_NO_AUTOSTART": "1",
             "SCRIBE_SHARED_VOICES": str(base / "shared"),
             "SCRIBE_TOKEN_FILE": str(base / "no-token"),
+            "XDG_RUNTIME_DIR": str(base / "run"),
         }
         (base / "run").mkdir()
         self.enterContext(mock.patch.dict(os.environ, env))
@@ -123,7 +125,7 @@ class ServiceFixture(unittest.TestCase):
 class WithService(ServiceFixture):
     def test_meeting_writes_to_output_and_returns_only_metadata(self):
         self.start_worker()
-        out, err = self.run_cli("run", "meeting.m4a", "--json")
+        out, err = self.run_cli("meeting", "meeting.m4a", "--meta-only")
         meta = json.loads(out)
         self.assertEqual(meta["failed"], 0)
         (m,) = meta["files"]
@@ -139,45 +141,109 @@ class WithService(ServiceFixture):
 
     def test_note_goes_to_stdout_and_leaves_no_files(self):
         self.start_worker()
-        out, _ = self.run_cli("run", "meeting.m4a", "--profile", "note")
+        out, _ = self.run_cli("note", "meeting.m4a")
         self.assertEqual(out.strip(), "hola qué tal")
         self.assertEqual([p.name for p in self.project.iterdir()], ["meeting.m4a"])
+        out, _ = self.run_cli("note", "meeting.m4a", "-o", "notes")  # unless told where
+        self.assertEqual(out, "")
+        self.assertTrue((self.project / "notes" / "meeting.md").exists())
 
-    def test_no_save_leaves_no_trace(self):
+    def test_to_stdout_leaves_no_trace(self):
         self.start_worker()
         self.run_cli("voices", "auto", "on")
         before = (self.project / "voices" / "library.json").read_text()
-        seen = []
-        real = core.process_batch
-        with mock.patch.object(
-            core, "process_batch", lambda items, tmp: seen.extend(items) or real(items, tmp)
+        seen, names = [], []
+        real, upload = core.process_batch, protocol.upload
+        with (
+            mock.patch.object(
+                core, "process_batch", lambda items, tmp: seen.extend(items) or real(items, tmp)
+            ),
+            mock.patch.object(
+                protocol, "upload", lambda path, name: names.append(name) or upload(path, name)
+            ),
         ):
-            out, _ = self.run_cli("run", "meeting.m4a", "--no-save", "--language", "en")
+            out, err = self.run_cli("meeting", "meeting.m4a", "-o", "-", "-l", "en")
         self.assertIn("**Speaker 1** [00:00:00]: hola qué tal", out)  # with speakers, to stdout
+        self.assertTrue(out.startswith("# meeting\n"))  # its name, kept by the client
+        self.assertEqual(names, ["audio.m4a"])  # the service is not told the file's name
+        self.assertNotIn("meeting.m4a", err)
         self.assertTrue(seen[0]["ephemeral"])
         self.assertEqual(seen[0]["language"], "en")
         self.assertFalse(seen[0]["prints"])  # with no known voices, no print is computed
         self.assertFalse((self.project / "output").exists())
         self.assertEqual((self.project / "voices" / "library.json").read_text(), before)
-        with self.assertRaises(SystemExit):
-            self.run_cli("run", "meeting.m4a", "--no-save", "--minutes")
+        for wrong in (["-o", "-", "--meta-only"], ["--format", "json"]):
+            with self.assertRaises(SystemExit):
+                self.run_cli("meeting", "meeting.m4a", *wrong)
 
-    def test_collecting_a_no_save_job_or_a_note_writes_nothing(self):
+    def test_formats_and_the_llm_stage_to_stdout(self):
         self.start_worker()
-        for flag in ("--no-save", "--profile=note"):
-            out, _ = self.run_cli("run", "meeting.m4a", flag, "--no-wait")
-            self.wait_state(out.strip(), "done")
-            out, _ = self.run_cli("run", "--collect", out.strip())
-            self.assertIn("hola qué tal", out)  # to stdout
+        out, _ = self.run_cli("meeting", "meeting.m4a", "-o", "-", "-f", "text")
+        self.assertEqual(out.strip(), "hola qué tal")  # a single speaker: no labels
+        out, _ = self.run_cli("note", "meeting.m4a", "-f", "json")
+        d = json.loads(out)
+        self.assertEqual((d["profile"], d["language"]), ("note", "es"))
+        self.assertEqual(d["turns"][0]["text"], "hola qué tal")
+
+        def fake_correct(turns_by_file, model, seed, auto, lang):
+            return {
+                k: [dict(t, text="Hola, ¿qué tal?") for t in v] for k, v in turns_by_file.items()
+            }, []
+
+        def fake_minutes(lines_by_file, model, glossary, lang):
+            return {k: "## Summary\n" + lines_by_file[k][0] for k in lines_by_file}
+
+        with (
+            mock.patch.object(service.correction, "correct", fake_correct),
+            mock.patch.object(service.correction, "write_minutes", fake_minutes),
+            mock.patch.object(service.correction, "unload", lambda model: None),
+        ):
+            out, _ = self.run_cli("note", "meeting.m4a", "-c")
+            self.assertEqual(out.strip(), "Hola, ¿qué tal?")  # the correction, in memory
+            out, _ = self.run_cli("meeting", "meeting.m4a", "-o", "-", "-cm")
+        self.assertTrue(out.startswith("# Acta: meeting"))  # the most finished: the minutes
+        self.assertIn("Hola, ¿qué tal?", out)  # written from the correction
+        self.assertEqual([p.name for p in self.project.iterdir()], ["meeting.m4a"])
+
+    def test_audio_from_standard_input(self):
+        self.start_worker()
+        piped = mock.Mock(buffer=io.BytesIO(b"piped audio"), isatty=lambda: False)
+        with mock.patch.object(sys, "stdin", piped):
+            out, _ = self.run_cli("note", "-")
+        self.assertEqual(out.strip(), "hola qué tal")
+        run = Path(self.tmp.name) / "run"
+        self.assertEqual(list(run.glob("scribe-stdin-*")), [])  # the spooled copy is gone
+        tty = mock.Mock(isatty=lambda: True)
+        with mock.patch.object(sys, "stdin", tty), self.assertRaises(SystemExit):
+            self.run_cli("note", "-")  # nothing piped in
+        with self.assertRaises(SystemExit):
+            self.run_cli("note", "-", "-")
+
+    def test_collecting_a_job_sent_to_stdout_writes_nothing(self):
+        self.start_worker()
+        for command in (["meeting", "meeting.m4a", "-o", "-"], ["note", "meeting.m4a"]):
+            out, _ = self.run_cli(*command, "--no-wait")
+            id_ = out.strip()
+            self.wait_state(id_, "done")
+            out, _ = self.run_cli("collect", id_, "-o", "elsewhere")  # it was sent to stdout
+            self.assertIn("hola qué tal", out)
             self.assertFalse((self.project / "output").exists())
+            self.assertFalse((self.project / "elsewhere").exists())
+
+    def test_completion_helpers_stay_out_of_the_help(self):
+        out, _ = io.StringIO(), None
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(["voices", "--help"])
+        self.assertNotIn("_voices", out.getvalue())
+        self.assertNotIn("_candidates", out.getvalue())
 
     def test_automatic_voices_naming_and_propagation(self):
         self.start_worker()
         self.run_cli("voices", "auto", "on")
-        self.run_cli("run", "meeting.m4a", "--attendees", "Marta, Luis")
+        self.run_cli("meeting", "meeting.m4a", "--attendees", "Marta, Luis")
         second = self.project / "second.m4a"
         second.write_bytes(b"x")
-        self.run_cli("run", "second.m4a", "--attendees", "Marta, Ana")
+        self.run_cli("meeting", "second.m4a", "--attendees", "Marta, Ana")
         j1, j2 = (self.project / "output" / f"{n}.json" for n in ("meeting", "second"))
         vid = json.loads(j1.read_text())["voices"]["speaker_0"]
         self.assertEqual(json.loads(j2.read_text())["voices"]["speaker_0"], vid)  # same voice
@@ -199,7 +265,7 @@ class WithService(ServiceFixture):
         broken = self.project / "broken.m4a"
         broken.write_bytes(b"x")
         with self.assertRaises(SystemExit) as end:
-            self.run_cli("run", "meeting.m4a", "broken.m4a")
+            self.run_cli("meeting", "meeting.m4a", "broken.m4a")
         self.assertEqual(end.exception.code, 1)
         self.assertTrue((self.project / "output" / "meeting.md").exists())
         self.assertFalse((self.project / "output" / "broken.md").exists())
@@ -222,7 +288,7 @@ class WithService(ServiceFixture):
         self.assertEqual(cli.collect(a)["state"], "done")
         self.assertEqual(cli.collect(a)["state"], "unknown")
         self.assertEqual(cli.collect(c)["state"], "cancelled")
-        out, _ = self.run_cli("run", "--collect", b, "--json")
+        out, _ = self.run_cli("collect", b, "--meta-only")
         self.assertEqual(len(json.loads(out)["files"]), 1)
 
     def test_cancel_a_running_job(self):
@@ -282,7 +348,7 @@ class WithService(ServiceFixture):
 
     def test_llm_stage_picks_prompt_language_and_writes_files(self):
         self.start_worker()
-        self.run_cli("run", "meeting.m4a", "--language", "en")
+        self.run_cli("meeting", "meeting.m4a", "-l", "en")
         calls = {}
 
         def fake_correct(turns_by_file, model, seed, auto, lang):
@@ -300,7 +366,7 @@ class WithService(ServiceFixture):
             mock.patch.object(service.correction, "write_minutes", fake_minutes),
             mock.patch.object(service.correction, "unload", lambda model: None),
         ):
-            self.run_cli("correct", "output/meeting.json", "--minutes")
+            self.run_cli("refine", "output/meeting.json", "-cm")
         self.assertEqual(calls, {"correct": "en", "minutes": "en"})  # not Spanish audio
         out = self.project / "output"
         self.assertIn("Hola, ¿qué tal?", (out / "meeting.corrected.md").read_text())
@@ -309,7 +375,7 @@ class WithService(ServiceFixture):
 
     def test_translation_then_minutes_in_that_language(self):
         self.start_worker()
-        self.run_cli("run", "meeting.m4a")
+        self.run_cli("meeting", "meeting.m4a")
         calls = {}
 
         def fake_translate(turns_by_file, target, model, glossary):
@@ -329,8 +395,7 @@ class WithService(ServiceFixture):
             mock.patch.object(service.correction, "write_minutes", fake_minutes),
             mock.patch.object(service.correction, "unload", lambda model: None),
         ):
-            self.run_cli("correct", "output/meeting.json", "--no-correct", "--translate", "fr",
-                         "--minutes")  # fmt: skip
+            self.run_cli("refine", "output/meeting.json", "--translate", "fr", "--minutes")
         self.assertEqual(calls["translate"], ("fr", ["Vega"]))
         self.assertEqual(calls["minutes"][0], "fr")
         self.assertIn("salut ça va", calls["minutes"][1][0])  # minutes from the translation
@@ -342,9 +407,9 @@ class WithService(ServiceFixture):
         self.assertEqual(d["translations"]["fr"][0]["text"], "salut ça va")
         self.assertEqual(d["turns"][0]["text"], "hola qué tal")  # the original stays
         with self.assertRaises(SystemExit):
-            self.run_cli("correct", "output/meeting.json", "--translate", "French")
+            self.run_cli("refine", "output/meeting.json", "-t", "French")
         with self.assertRaises(SystemExit):
-            self.run_cli("correct", "output/meeting.json", "--no-correct")
+            self.run_cli("refine", "output/meeting.json")  # nothing to do
 
 
 class OverTheNetwork(ServiceFixture):
@@ -376,7 +441,7 @@ class OverTheNetwork(ServiceFixture):
         for token in (None, "c" * 40):
             self.as_client(token)
             with self.assertRaises(SystemExit) as end:
-                self.run_cli("run", "meeting.m4a")
+                self.run_cli("meeting", "meeting.m4a")
             self.assertIn("token", str(end.exception.code))
             self.assertEqual(protocol.call("GET", "/v1/health")[0], 200)  # health is public
             self.assertEqual(protocol.call("GET", "/v1/jobs")[0], 401)
@@ -390,7 +455,7 @@ class OverTheNetwork(ServiceFixture):
         with mock.patch.object(
             core, "process_batch", lambda items, tmp: seen.extend(items) or real(items, tmp)
         ):
-            out, _ = self.run_cli("run", "meeting.m4a", "--json")
+            out, _ = self.run_cli("meeting", "meeting.m4a", "--meta-only")
         self.assertEqual(json.loads(out)["failed"], 0)
         d = json.loads((self.project / "output" / "meeting.json").read_text())
         self.assertEqual(d["audio"], str(self.audio))  # the client remembers its own path
@@ -500,3 +565,17 @@ class StopChildren(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LanguageChunks(unittest.TestCase):
+    def test_the_longest_speech_first_in_short_pieces(self):
+        segments = [
+            {"start": 0.0, "end": 3.0, "speaker": "speaker_0"},
+            {"start": 5.0, "end": 30.0, "speaker": "speaker_1"},
+            {"start": 31.0, "end": 31.4, "speaker": "speaker_0"},
+        ]
+        self.assertEqual(
+            core.speech_chunks(segments, 40.0),
+            [(5.0, 15.0), (15.0, 25.0), (25.0, 30.0), (0.0, 3.0)],
+        )
+        self.assertEqual(core.speech_chunks([], 4.0), [(0.0, 4.0)])  # nobody: the start

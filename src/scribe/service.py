@@ -116,6 +116,8 @@ def validate(type_, p):
             raise ValueError("profile must be meeting or note")
         if p.get("asr") not in ("dicow", "canary"):
             raise ValueError("asr must be dicow or canary")
+        if p.get("language", "auto") != "auto" and not LANGUAGE_CODE.match(str(p["language"])):
+            raise ValueError("language must be auto or a code such as es, en or pt-BR")
     elif type_ == "prints":
         upload(p.get("upload"))
     elif type_ == "llm":
@@ -358,7 +360,7 @@ class Service:
                         # a note is a single voice: Canary directly, no diarization or DiCoW
                         "asr": "canary" if j.params["profile"] == "note" else j.params["asr"],
                         "profile": j.params["profile"],
-                        "language": j.params.get("language") or "es",
+                        "language": j.params.get("language") or "auto",
                         "prints": bool(j.params.get("prints")),
                         "ephemeral": bool(j.params.get("ephemeral")),
                     }

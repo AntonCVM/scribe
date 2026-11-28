@@ -63,88 +63,111 @@ after 5 min without work and exits after 30. `scribe queue` shows what it is doi
 
 ## Usage
 
-From the client's or project's folder:
+Two commands transcribe, depending on who speaks:
 
 ```sh
-scribe run --correct --minutes meeting1.m4a meeting2.m4a
+scribe note message.opus             # one voice: the text, to stdout; saves nothing
+scribe meeting -cm meeting1.m4a      # several: who said what, into ./output (+ correction, minutes)
 ```
 
+Short and long options are the same thing (`-c` = `--correct`, `-m` = `--minutes`,
+`-t LANG` = `--translate LANG`, `-l` = `--language`, `-o` = `--out`, `-f` = `--format`).
 Several recordings in one command are processed stage by stage: each model is loaded once.
-The DiCoW stage uses its own environment (`dicow/`), which uv prepares the first time.
 
-For each recording, in `./output/` (or `--out`):
+### Meetings, calls, interviews
+
+From the client's or project's folder, `scribe meeting` writes for each recording, in
+`./output/` (or `-o DIR`):
 
 | File | Content |
 |---|---|
 | `meeting1.md` | Transcript: `**Speaker N** [hh:mm:ss]: text` |
-| `meeting1.corrected.md` | The same, corrected by the LLM (`--correct`) |
-| `meeting1.en.md` | Translation into that language (`--translate en`) |
-| `meeting1.minutes.md` | Minutes: participants, summary, decisions, tasks… (`--minutes`) |
+| `meeting1.corrected.md` | The same, corrected by the LLM (`-c`) |
+| `meeting1.en.md` | Translation into that language (`-t en`) |
+| `meeting1.minutes.md` | Minutes: participants, summary, decisions, tasks… (`-m`) |
 | `meeting1.json` | Data to reprocess (segments, turns, names…) |
 | `glossary.txt` | Glossary shared by the batch, proposed by the LLM |
+
+`--asr canary` swaps DiCoW for Canary (more readable on clean audio, worse with overlaps).
+The DiCoW stage uses its own environment (`dicow/`), which uv prepares the first time.
 
 ### Voice messages
 
 ```sh
-scribe run --profile note message.ogg     # the text, to standard output; saves nothing
+scribe note message.opus             # the text
+scribe note *.opus | wl-copy         # several, to the clipboard
+scribe note -c message.opus          # corrected by the LLM
+scribe note message.opus -o notes    # saved as notes/message.{json,md} instead
 ```
 
 A single voice, no diarization: fast, and the model stays loaded between consecutive notes.
 
-### Leaving no trace
+### Pipes: everything through stdout
+
+`-o -` sends the result to standard output instead of files, and `-` as the audio reads it
+from standard input:
 
 ```sh
-scribe run video.m4a --no-save            # the transcript with speakers, to stdout
+yt-dlp -qf bestaudio -o - URL | scribe meeting - -o - > interview.md
+scribe meeting talk.m4a -o - -t es           # an English talk, translated
+scribe meeting call.m4a -o - -cm             # only the minutes come out
+scribe note message.opus -f json | jq .      # the whole result, one JSON line per audio
 ```
 
-For one-off queries (a public video, someone else's audio): it writes no `output/`, saves no
-voices, and the file name does not appear in the service log. Voices you already know are
-still recognised, read-only.
+What comes out is the most finished thing asked for: the minutes, else the translation, else
+the correction, else the transcript. `-f text` (a note's default) is plain text, `md` (a
+meeting's) has speakers and times, `json` everything.
 
-### Other languages
+To stdout **nothing is left behind**: no file, no voice saved, and the service is not even
+told the file's name. Known voices are still recognised, read-only. That is why `note` does
+it by default, and it suits a public video or someone else's audio.
 
-```sh
-scribe run call.m4a --language en --correct --minutes
-```
+### Language
 
-`--language` is passed to the ASR (default `es`). The LLM prompts are in Spanish for Spanish
-audio and switch to the language-neutral English ones otherwise (minutes then come out in
-English); force either with `--prompt-lang es|en`. Only Spanish has been tested.
+`-l auto` (the default) detects the language of each recording from a few stretches of
+speech (AmberNet, 107 languages; for a note, one of Canary's 25). It may fail on very short
+audio or mixed languages: `-l es` forces it. The detected language is shown in the progress
+and stored in the JSON.
+
+The LLM prompts are in Spanish for Spanish audio and switch to the language-neutral English
+ones otherwise (minutes then come out in English); `--prompt-lang es|en` forces either. Only
+Spanish has been tested.
 
 ### Translation
 
 ```sh
-scribe run call.m4a --language en --correct --translate es --minutes
-scribe correct output/call.json --no-correct --translate fr   # from the earlier correction
+scribe meeting call.m4a -l en -c -t es -m
+scribe refine output/call.json -t fr          # later, from the earlier correction
 ```
 
-`--translate LANG` adds `call.LANG.md`, same speakers and times, translated turn by turn after
-the correction (the corrected original stays next to it to check against). The minutes are
-then written from the translation, in that language.
+`-t LANG` adds `call.LANG.md`, same speakers and times, translated turn by turn after the
+correction (the corrected original stays next to it to check against). The minutes are then
+written from the translation, in that language.
 
 ### For agents and scripts
 
 ```sh
-scribe run call.wav --out /wherever --json
+scribe meeting call.wav -o /wherever --meta-only
 ```
 
 Only metadata goes to stdout (paths, duration, speakers, words), never the content; progress
-goes to stderr. `--no-wait` queues and returns an id; `--collect ID` picks it up later
-(uncollected results expire in an hour). `scribe cancel ID` cancels a job, queued or
-running (it stops at its next step); Ctrl-C while waiting does the same.
+goes to stderr. `--no-wait` queues and prints an id; `scribe collect ID` picks it up later,
+as it was sent (files, or stdout if it was sent with `-o -`; uncollected results expire in
+an hour). `scribe cancel ID` cancels a job, queued or running (it stops at its next step);
+Ctrl-C while waiting does the same.
 
 ### Glossary
 
 The LLM proposes a glossary shared by the batch (`output/glossary.txt`). Review it and leave
 it as `./glossary.txt` in the client's folder: from then on only that one is used.
-`--glossary "Name, Company"` adds terms; `--glossary-file` uses another file.
+`-g "Name, Company"` adds terms; `--glossary-file` uses another file.
 
 ### Only the LLM part
 
 ```sh
-scribe correct output/*.json --minutes     # corrects and writes minutes
-scribe correct output/*.json --only-minutes
-scribe correct output/*.json --no-correct --translate en
+scribe refine output/*.json -cm      # corrects and writes minutes
+scribe refine output/*.json -m       # only the minutes (from the correction, if there is one)
+scribe refine output/*.json -t en    # only the translation
 ```
 
 ### Voices
@@ -152,19 +175,19 @@ scribe correct output/*.json --no-correct --translate en
 **A voice print is biometric data, named or not: keep it only with the person's consent.**
 
 ```sh
-scribe name output/meeting1.json speaker_0=Ana "speaker_2=Luis Pérez"
+scribe label output/meeting1.json speaker_0=Ana "speaker_2=Luis Pérez"
 ```
 
 Puts the names in that recording and saves each person's voice in that folder's `./voices/`.
-In the project's following recordings they are recognised by themselves. With `--no-save` it
-only renames. Each speaker's `speaker_N` is in the `.json` (`turns`).
+In the project's following recordings they are recognised by themselves. With `--no-voices`
+it only renames. Each speaker's `speaker_N` is in the `.json` (`turns`).
 
 If everyone who speaks in a project has consented, automatic saving also remembers whoever
 has no name yet:
 
 ```sh
 scribe voices auto on          # in the project's folder
-scribe run meeting2.m4a --attendees "Ana, Luis"
+scribe meeting meeting2.m4a --attendees "Ana, Luis"
 scribe voices                  # project and shared voices
 scribe voices suggest          # what to link, merge or confirm
 scribe voices name voice_a3f9c1 Ana       # applied to all their recordings
@@ -212,7 +235,7 @@ starts on demand.) On each client, the address and its token:
 ```sh
 export SCRIBE_HOST=100.64.0.1:8765
 echo "<laptop's token>" > ~/.config/scribe/token && chmod 600 ~/.config/scribe/token
-scribe run meeting.m4a          # uploads the audio, writes ./output here, as always
+scribe meeting meeting.m4a      # uploads the audio, writes ./output here, as always
 ```
 
 Each token sees and cancels only its own jobs; on the server, `scribe queue` shows all of

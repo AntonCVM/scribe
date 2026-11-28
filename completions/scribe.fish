@@ -1,6 +1,6 @@
 # Completions for `scribe`. Candidates when naming or linking a voice come ordered by
 # voice similarity (and then by the attendee lists): hence -k, no re-sorting.
-set -l commands run correct name voices queue cancel setup serve
+set -l commands note meeting refine label voices queue collect cancel setup serve
 set -l actions list suggest auto name merge link promote confirm delete always enroll
 
 function __scribe_voices_args
@@ -19,39 +19,39 @@ function __scribe_voices_at
 end
 
 complete -c scribe -f
-complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a run -d "Transcribe audio files"
-complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a correct -d "LLM stage: correction and minutes"
-complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a name -d "Name the speakers of a recording"
+complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a note -d "A voice message: the text to stdout"
+complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a meeting -d "A conversation: who said what"
+complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a refine -d "LLM stage: correction, translation, minutes"
+complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a label -d "Name the speakers of a recording"
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a voices -d "Saved voices"
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a queue -d "What the service is doing"
+complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a collect -d "Collect a --no-wait job"
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a cancel -d "Cancel a job"
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a setup -d "Prepare the models' environments"
 complete -c scribe -n "not __fish_seen_subcommand_from $commands" -a serve -d "Run the service"
-complete -c scribe -n "__fish_seen_subcommand_from cancel" \
+complete -c scribe -n "__fish_seen_subcommand_from cancel collect" \
     -a "(scribe queue 2>/dev/null | string match -r '^[0-9a-f]{8}')"
 
-complete -c scribe -n "__fish_seen_subcommand_from run correct name" -F
-complete -c scribe -n "__fish_seen_subcommand_from run" -l out -r -a "(__fish_complete_directories)" -d "Output folder"
-complete -c scribe -n "__fish_seen_subcommand_from run" -l profile -x -a "meeting note" -d "Kind of audio"
-complete -c scribe -n "__fish_seen_subcommand_from run" -l asr -x -a "dicow canary" -d "ASR model"
-complete -c scribe -n "__fish_seen_subcommand_from run" -l language -x -d "Language of the audio"
-complete -c scribe -n "__fish_seen_subcommand_from run" -l correct -d "Correct with the local LLM"
-complete -c scribe -n "__fish_seen_subcommand_from run correct" -l minutes -d "Write the minutes"
-complete -c scribe -n "__fish_seen_subcommand_from correct" -l only-minutes -d "Only the minutes"
-complete -c scribe -n "__fish_seen_subcommand_from correct" -l no-correct -d "Reuse the earlier correction"
-complete -c scribe -n "__fish_seen_subcommand_from run correct" -l translate -x -a "en es fr de it pt ca gl eu nl" -d "Also translate into"
-complete -c scribe -n "__fish_seen_subcommand_from run correct" -l prompt-lang -x -a "es en" -d "Language of the LLM prompts"
-complete -c scribe -n "__fish_seen_subcommand_from run correct" -l glossary -x -d "Glossary seed"
-complete -c scribe -n "__fish_seen_subcommand_from run correct" -l glossary-file -r -d "Reviewed glossary"
-complete -c scribe -n "__fish_seen_subcommand_from run" -l attendees -x -d "Who was there"
-complete -c scribe -n "__fish_seen_subcommand_from run" -l no-voices -d "Neither recognise nor save voices"
-complete -c scribe -n "__fish_seen_subcommand_from run" -l json -d "Only metadata, as JSON"
-complete -c scribe -n "__fish_seen_subcommand_from run" -l no-wait -d "Queue and exit"
-complete -c scribe -n "__fish_seen_subcommand_from run" -l collect -x -d "Collect a --no-wait job"
-complete -c scribe -n "__fish_seen_subcommand_from run name" -l no-save -d "Leave nothing saved"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting refine label" -F
+complete -c scribe -n "__fish_seen_subcommand_from note meeting collect" -s o -l out -r -a "- (__fish_complete_directories)" -d "Output folder, or - for stdout"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting collect" -s f -l format -x -a "text md json" -d "Format for -o -"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting collect" -l meta-only -d "Only metadata of the files, as JSON"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting" -s l -l language -x -a "auto es en fr de it pt ca gl eu nl" -d "Language of the audio"
+complete -c scribe -n "__fish_seen_subcommand_from meeting" -l asr -x -a "dicow canary" -d "ASR model"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s c -l correct -d "Correct with the local LLM"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s t -l translate -x -a "en es fr de it pt ca gl eu nl" -d "Translate into"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s m -l minutes -d "Write the minutes"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -l llm -x -d "Ollama model"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -l prompt-lang -x -a "es en" -d "Language of the LLM prompts"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -s g -l glossary -x -d "Glossary seed"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting refine" -l glossary-file -r -d "Reviewed glossary"
+complete -c scribe -n "__fish_seen_subcommand_from meeting collect" -l attendees -x -d "Who was there"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting label" -l no-voices -d "Neither recognise nor save voices"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting" -l no-wait -d "Queue and exit"
+complete -c scribe -n "__fish_seen_subcommand_from label" -l audio -r -d "Original audio"
 complete -c scribe -n "__fish_seen_subcommand_from serve" -l listen -x -d "Also listen on TCP (host:port, needs SCRIBE_TOKENS)"
-complete -c scribe -n "__fish_seen_subcommand_from run name voices" -l voices -r -a "(__fish_complete_directories)" -d "Project voices folder"
-complete -c scribe -n "__fish_seen_subcommand_from name voices" -l force -d "Go on even if the voices look little alike"
+complete -c scribe -n "__fish_seen_subcommand_from note meeting label voices collect" -l voices -r -a "(__fish_complete_directories)" -d "Project voices folder"
+complete -c scribe -n "__fish_seen_subcommand_from label voices" -l force -d "Go on even if the voices look little alike"
 
 complete -c scribe -n "__fish_seen_subcommand_from voices; and test (count (__scribe_voices_args)) -eq 0" -a list -d "Project and shared voices"
 complete -c scribe -n "__fish_seen_subcommand_from voices; and test (count (__scribe_voices_args)) -eq 0" -a suggest -d "Proposals to link, merge, confirm"

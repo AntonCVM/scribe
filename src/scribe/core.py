@@ -36,6 +36,38 @@ from scribe.voices import MODEL as PRINT_MODEL
 
 DIAR_MODEL = "nvidia/Nemotron-3-Diarization"
 ASR_MODEL = "nvidia/canary-1b-v2"
+# Spoken language identification (VoxLingua107's 107 languages), for `language: auto`.
+LANGID_MODEL = "langid_ambernet"
+# What Canary-1B-v2 transcribes: a note (always Canary) can only be heard as one of these.
+CANARY_LANGUAGES = frozenset(
+    [
+        "bg",
+        "cs",
+        "da",
+        "de",
+        "el",
+        "en",
+        "es",
+        "et",
+        "fi",
+        "fr",
+        "hr",
+        "hu",
+        "it",
+        "lt",
+        "lv",
+        "mt",
+        "nl",
+        "pl",
+        "pt",
+        "ro",
+        "ru",
+        "sk",
+        "sl",
+        "sv",
+        "uk",
+    ]
+)
 
 # The DiCoW stage's project (pyproject.toml, uv.lock, dicow_batch.py) and the environment uv
 # keeps for it. From a checkout, `dicow/` and its `.venv`; installed, the packaged wrapper
@@ -145,8 +177,14 @@ def has_resident(key=None):
     return bool(_resident) if key is None else key in _resident
 
 
+# The language identifier lives outside that slot: it is small (~30M parameters), and loading
+# it must not evict Canary between one note and the next. Released with everything else.
+_langid = {}
+
+
 def release_models():
     _resident.clear()
+    _langid.clear()
     if "torch" in sys.modules:  # without torch loaded there is nothing to empty
         import torch
 
@@ -578,6 +616,60 @@ def voice_prints(wavs, diar, speakers=None):
     return result
 
 
+# --- language ----------------------------------------------------------------------------
+
+
+def speech_chunks(segments, duration, size=10.0, count=4):
+    """Up to `count` stretches of ≤`size` s where someone speaks, longest segments first."""
+    chunks = []
+    for seg in sorted(segments, key=lambda s: s["start"] - s["end"]):
+        a = seg["start"]
+        while a < seg["end"] and len(chunks) < count:
+            b = min(seg["end"], a + size)
+            if b - a >= 1.0 or not chunks:
+                chunks.append((a, b))
+            a = b
+    return chunks or [(0.0, min(duration, size))]
+
+
+def detect_languages(wavs, diar, allowed):
+    """{wav: language code} heard in each audio, averaging the identifier's probabilities
+    over a few stretches of speech. `allowed[wav]`: the codes its ASR can transcribe (None:
+    any)."""
+    import soundfile as sf
+    import torch
+    from nemo.collections.asr.models import EncDecSpeakerLabelModel
+
+    if "model" not in _langid:
+        _langid["model"] = load_on_gpu(EncDecSpeakerLabelModel, LANGID_MODEL)
+    model = _langid["model"]
+    labels = [str(x).split(":")[0].strip() for x in model.cfg.train_ds.labels]
+    result = {}
+    for w in wavs:
+        check_cancelled()
+        audio, sr = sf.read(str(w), dtype="float32")
+        total = None
+        for a, b in speech_chunks(diar[w], len(audio) / sr):
+            piece = audio[int(a * sr) : int(b * sr)]
+            if len(piece) < sr // 2:
+                continue
+            _, logits = model.infer_segment(piece)
+            p = torch.softmax(logits[0].float(), dim=0)
+            total = p if total is None else total + p
+        if total is None:
+            result[w] = "es"  # nothing to hear: there will be nothing to transcribe either
+            print(f"[language] {w.stem}: no speech to tell, es")
+            continue
+        total = total / total.sum()
+        ranked = sorted(zip(total.tolist(), labels, strict=True), reverse=True)
+        ok = [(p, c) for p, c in ranked if allowed.get(w) is None or c in allowed[w]]
+        p, code = ok[0] if ok else (0.0, "es")
+        heard = f"; heard {ranked[0][1]} ({ranked[0][0]:.2f})" if ranked[0][1] != code else ""
+        print(f"[language] {w.stem}: {code} ({p:.2f}){heard}")
+        result[w] = code
+    return result
+
+
 # --- jobs ------------------------------------------------------------------------------------
 
 
@@ -619,10 +711,17 @@ def process_batch(items, tmp):
         release_models()
         check_gpu(12 if meetings else 6)  # 6 GB for Canary alone: an estimate, not measured
 
-    language = {wavs[i]: items[i].get("language") or "es" for i in wavs}
+    language = {wavs[i]: items[i].get("language") or "auto" for i in wavs}
     diar = {wavs[i]: _single_speaker(_duration(wavs[i])) for i in notes}
     if meetings:
         diar.update(diarize([wavs[i] for i in meetings]))
+    if unknown := [w for w, lang in language.items() if lang == "auto"]:
+        # Canary only knows its 25 languages; DiCoW (Whisper) knows the identifier's.
+        allowed = {
+            wavs[i]: None if i in meetings and items[i]["asr"] == "dicow" else CANARY_LANGUAGES
+            for i in wavs
+        }
+        language.update(detect_languages(unknown, diar, allowed))
     with_print = [wavs[i] for i in wavs if items[i].get("prints") and diar[wavs[i]]]
     prints = voice_prints(with_print, diar) if with_print else {}
 
