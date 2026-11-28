@@ -77,7 +77,8 @@ slot on the GPU (asking for another frees the previous one).
 6. **`scribe note`** (voice message, one person): no diarization, Canary directly with
    windows cut by energy; Canary stays loaded between notes. Its default is `-o -`: the text
    to stdout, nothing written.
-7. **LLM stage** (`--correct`, `--translate`, `--minutes`; a separate job in the same queue), Ollama
+7. **LLM stage** (`--correct`, `--translate`, `--minutes`, `--summary`; a separate job in the same
+   queue), Ollama
    `qwen3.8:27b-q6-mtp`, no thinking, `num_ctx` 16384; unloaded at the end (`keep_alive: 0`):
    - **Shared glossary of the batch** (`output/glossary.txt`): extraction per fragment and a
      consolidation. It is noisy; review it once per client and leave it as `./glossary.txt`
@@ -95,10 +96,14 @@ slot on the GPU (asking for another frees the previous one).
      with fixed sections. Inventing is forbidden. Written from the translation if there is
      one, and in its language; the title follows that language (`render.MINUTES_TITLE`).
      Speaker labels stay `Speaker N` (they are what `label` replaces later).
+   - **Summary** (`--summary`) → `<name>.summary.md`: prose, no sections, its length fitted
+     to the recording. Straight from the transcript when it fits in one fragment, otherwise
+     from the same per-fragment notes as the minutes; same language and title rules
+     (`render.SUMMARY_TITLE`).
    - **Prompts**: correction and glossary follow the transcript (`--prompt-lang`: `es`, tuned
      for Spanish from Spain, or `en`, language-neutral; default `es` when all the audio is
-     Spanish). Translation and minutes follow the language they write in: Spanish prompts for
-     `es`, otherwise the English ones with the language filled in (`prompts_for`).
+     Spanish). Translation, minutes and summary follow the language they write in: Spanish
+     prompts for `es`, otherwise the English ones with the language filled in (`prompts_for`).
 
 **Language**: `-l/--language` (default `auto`: detected, step 3) is passed to both ASR
 models and stored in the JSON. Canary needs it (source and target language go in the same
@@ -133,18 +138,18 @@ plus those marked `always`).
 ## Commands
 
 Short and long options are equivalent (`-o/--out`, `-l/--language`, `-c/--correct`,
-`-t/--translate`, `-m/--minutes`, `-f/--format`, `-g/--glossary`); keep both when adding one
-that is used often.
+`-t/--translate`, `-m/--minutes`, `-s/--summary`, `-f/--format`, `-g/--glossary`); keep both
+when adding one that is used often.
 
 - `scribe note AUDIO…` / `scribe meeting AUDIO… [--asr dicow|canary] [--attendees "A, B"]`,
   both with `[-o DIR|-] [-f text|md|json] [--meta-only] [-l auto|CODE] [-c] [-t LANG] [-m]
-  [--no-voices] [--no-wait]`. The command is the profile. `-` as AUDIO reads stdin (spooled
-  to a private temporary file, deleted after the upload). `-o -`: the most finished result
-  (minutes > translation > correction > transcript) to stdout, the LLM stage in memory,
-  nothing written; the service gets `audio.<ext>` as the name. `note` defaults to `-o -`,
-  `meeting` to `./output`.
-- `scribe refine JSON… [-c] [-t LANG] [-m] [--prompt-lang es|en]` (LLM only; nothing
-  implied: translation and minutes reuse the earlier correction if there is one)
+  [-s] [--no-voices] [--no-wait]`. The command is the profile. `-` as AUDIO reads stdin
+  (spooled to a private temporary file, deleted after the upload). `-o -`: the most finished
+  result (summary and/or minutes > translation > correction > transcript) to stdout, the LLM
+  stage in memory, nothing written; the service gets `audio.<ext>` as the name. `note`
+  defaults to `-o -`, `meeting` to `./output`.
+- `scribe refine JSON… [-c] [-t LANG] [-m] [-s] [--prompt-lang es|en]` (LLM only; nothing
+  implied: translation, minutes and summary reuse the earlier correction if there is one)
 - `scribe label JSON speaker_1=Name … [--no-voices]` (names in one recording; saves the
   voice)
 - `scribe voices [list|suggest|auto on/off|name|merge|link|promote|confirm|delete|
