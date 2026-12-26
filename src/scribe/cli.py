@@ -346,6 +346,19 @@ def metadata(j, d):
 # --- LLM stage -------------------------------------------------------------------------------
 
 
+def llm_job(params):
+    """Run the LLM stage in the service or, if it does not reach Ollama, here."""
+    ensure_service()
+    if protocol.call("GET", "/v1/health")[1].get("llm", True):
+        return job("llm", params)
+    from scribe import correction
+
+    # The LLM needs the whole VRAM; if the service is busy, both share it as they can.
+    call("POST", "/v1/unload", {})
+    correction.print = note
+    return correction.run(params)
+
+
 def llm_stage(stems, docs, args, ephemeral=False):
     """Shared glossary → correction → translation → minutes and summary for a batch of
     transcripts, as `args` asks, in a single job (one LLM load). `docs` (dicts shaped like a
@@ -376,8 +389,7 @@ def llm_stage(stems, docs, args, ephemeral=False):
         f"audio-{i + 1}" if ephemeral else f"{i}-{s}" if repeated else s
         for i, s in enumerate(stems)
     ]
-    res = job(
-        "llm",
+    res = llm_job(
         {
             "files": {
                 k: {

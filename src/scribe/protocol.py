@@ -5,6 +5,8 @@ The same API on both, the way Docker and llama.cpp do it: only the address chang
 - **Unix socket** (default, `$XDG_RUNTIME_DIR/scribe/service.sock`, 0700 folder): its
   permissions are the access control. The caller is "local", the machine's owner: it sees
   and can cancel every job, and stop the service.
+- **Behind a front** (`SCRIBE_FRONT=127.0.0.1:port` on the service): something in between
+  has checked who the client is and says it in `X-Scribe-Client`; each sees only its own.
 - **TCP** (`SCRIBE_LISTEN=host:port` on the service, `SCRIBE_HOST` on the client): every
   request but `/v1/health` needs `Authorization: Bearer <token>`, from the service's tokens
   file (`SCRIBE_TOKENS`, one `name token` per line, readable only by its owner). Each token
@@ -17,7 +19,9 @@ service through a browser (the DNS-rebinding class of bugs Ollama had, CVE-2024-
 The audio travels in the request, never as a path: the service reads nothing of the
 client's disk, so it can live on another machine.
 
-    GET    /v1/health                → {"ok": true}  (no token needed)
+    GET    /v1/health                → {"ok": true, "llm": bool, "loaded": bool}  (no token
+                                     needed); llm: it takes `llm` jobs, else the client runs
+                                     that stage; loaded: it keeps a model in the GPU
     PUT    /v1/uploads?name=a.m4a    body: the audio → {"upload": id}
     POST   /v1/jobs[?follow=1]       {type, params} → {"id"}; with follow, a stream of JSON
                                      lines: {"id"}, {"progress": line}…, and the final state
@@ -25,6 +29,7 @@ client's disk, so it can live on another machine.
     GET    /v1/jobs/ID/events        the stream of `follow`, from the start
     POST   /v1/jobs/ID/collect       the final state if it finished, else {"state": queued|running}
     DELETE /v1/jobs/ID               cancel → {"cancelled": bool, "was": queued|running|null}
+    POST   /v1/unload                free the GPU now; 409 while a job runs or waits
     POST   /v1/stop                  local only: the service exits
 
 Final states: {"state": "done", "result": …} or {"state": "error" | "cancelled", "error": …}.

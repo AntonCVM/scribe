@@ -39,7 +39,7 @@ import time
 import traceback
 from urllib.parse import parse_qs, urlsplit
 
-from scribe import core, correction, protocol, render
+from scribe import core, correction, protocol
 
 UNLOAD_S = float(os.environ.get("SCRIBE_UNLOAD_S") or 300)
 EXIT_S = float(os.environ.get("SCRIBE_EXIT_S") or 1800)
@@ -49,6 +49,9 @@ MAX_UPLOAD = int(float(os.environ.get("SCRIBE_MAX_UPLOAD_MB") or 4096) * 2**20)
 MAX_JSON = 64 * 2**20  # an `llm` job carries whole transcripts
 FINAL = ("done", "error", "cancelled")
 LANGUAGE_CODE = re.compile(r"^[a-z]{2,3}(-[A-Za-z]{2,4})?$")
+# Without a way to Ollama (a sandbox with no network): `llm` jobs are refused, and
+# `/v1/health` says so, so that the client runs that stage itself.
+NO_LLM = bool(os.environ.get("SCRIBE_NO_LLM"))
 JOB_URL = re.compile(r"^/v1/jobs/([0-9a-f]{8})(/events|/collect)?$")
 
 log = functools.partial(print, flush=True)
@@ -121,6 +124,8 @@ def validate(type_, p):
     elif type_ == "prints":
         upload(p.get("upload"))
     elif type_ == "llm":
+        if NO_LLM:
+            raise ValueError("this service does not reach an LLM: the client runs that stage")
         if not p.get("files") or not any(
             p.get(k) for k in ("correct", "translate", "minutes", "summary")
         ):
@@ -387,51 +392,17 @@ class Service:
                         )
                     }
                 ]
-            return [self._llm(job.params)]
+            core.release_models()  # the LLM needs the whole VRAM
+            return [correction.run(job.params)]
 
-    def _llm(self, p):
-        """Shared glossary → correction → translation → minutes and summary, with a single load
-        of the LLM (Ollama)."""
-        core.release_models()  # the LLM needs the whole VRAM
-        model, files, lang = p.get("model"), p["files"], p.get("prompt_lang") or "es"
-        target = p.get("translate")
-        res = {
-            "glossary": list(p.get("seed") or []),
-            "corrected": {},
-            "translated": {},
-            "minutes": {},
-            "summary": {},
-            # minutes and summary in the translation's language; otherwise in the prompts' one
-            "minutes_lang": target or lang,
-        }
-        try:
-            if p.get("correct"):
-                res["corrected"], res["glossary"] = correction.correct(
-                    {k: f["turns"] for k, f in files.items()},
-                    model,
-                    res["glossary"],
-                    auto=bool(p.get("auto")),
-                    lang=lang,
-                )
-            text = {k: res["corrected"].get(k) or f["turns"] for k, f in files.items()}
-            if target:
-                res["translated"] = correction.translate(text, target, model, res["glossary"])
-                text = res["translated"]
-            lines = {
-                k: render.minutes_lines(text[k], f.get("names"), f.get("voices"))
-                for k, f in files.items()
-            }
-            if p.get("minutes"):
-                res["minutes"] = correction.write_minutes(
-                    lines, model, res["glossary"], res["minutes_lang"]
-                )
-            if p.get("summary"):
-                res["summary"] = correction.write_summary(
-                    lines, model, res["glossary"], res["minutes_lang"]
-                )
-        finally:
-            correction.unload(model)
-        return res
+    def unload(self):
+        """Let go of the GPU now, if nothing is running or queued. Returns whether it did."""
+        with self.cond:
+            if self.running or self.queue:
+                return False
+            core.release_models()  # under the lock: the worker cannot start a job meanwhile
+        log("[gpu] models released on request")
+        return True
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -466,7 +437,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return int(value) if value and value.isdigit() else None
 
     def identity(self):
-        """Who is asking: "local" over the Unix socket, a token's name over TCP."""
+        """Who is asking: "local" over the Unix socket, a token's name over TCP; behind a front
+        (`SCRIBE_FRONT`), who the front says. Its header is the front's own, never the
+        client's; without one, whoever is let past the front."""
+        if self.server.front:
+            return f"front:{self.headers.get('X-Scribe-Client') or 'direct'}"
         tokens = self.server.tokens
         if tokens is None:
             return "local"
@@ -510,7 +485,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.headers.get("Origin") is not None:
                 raise Refused(403, "requests from web pages are refused")
             if (method, url.path) == ("GET", "/v1/health"):
-                return self.reply(200, {"ok": True})
+                return self.reply(
+                    200, {"ok": True, "llm": not NO_LLM, "loaded": core.has_resident()}
+                )
             who = self.identity()
             if (method, url.path) == ("PUT", "/v1/uploads"):
                 name = (query.get("name") or ["audio"])[0]
@@ -526,6 +503,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return service.follow(job.id, self.wfile)
             if (method, url.path) == ("GET", "/v1/jobs"):
                 return self.reply(200, {"jobs": service.listing(who)})
+            if (method, url.path) == ("POST", "/v1/unload"):
+                self.json_body()
+                if not service.unload():
+                    raise Refused(409, "a job is running or queued")
+                return self.reply(200, {"ok": True})
             if (method, url.path) == ("POST", "/v1/stop"):
                 if who != "local":
                     raise Refused(403, "only the machine's owner stops the service")
@@ -559,11 +541,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     tokens = None  # the socket's permissions are the access control
+    front = False
 
 
 class TCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
     allow_reuse_address = True
+    front = False
 
 
 class TCP6Server(TCPServer):
@@ -622,7 +606,11 @@ def clean_temporaries(folder):
 
 def main(listen=()):
     """Serve on this user's Unix socket and on `listen` + `SCRIBE_LISTEN` (TCP, needs
-    `SCRIBE_TOKENS`); or on whatever sockets systemd passes (socket activation)."""
+    `SCRIBE_TOKENS`); or on whatever sockets systemd passes (socket activation).
+
+    `SCRIBE_FRONT=host:port` instead: only there, without tokens, for a front that checks who
+    each client is and says it in `X-Scribe-Client`. Loopback only: whoever reaches that port
+    could claim to be anyone."""
     os.umask(0o077)  # socket and temporaries, the user's only
     path = protocol.socket_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -636,7 +624,13 @@ def main(listen=()):
         return tokens
 
     servers, owned = [], []
-    if activated := systemd_sockets():
+    if front := os.environ.get("SCRIBE_FRONT"):
+        kind, where = protocol.parse_address(front)
+        if kind != "tcp" or where[0] != "127.0.0.1":
+            sys.exit(f"SCRIBE_FRONT takes 127.0.0.1:port: {front}")
+        servers.append(bind_tcp(where, None))
+        servers[0].front = True
+    elif activated := systemd_sockets():
         for s in activated:
             tcp = s.family != socket.AF_UNIX
             servers.append(adopt(s, network(s.getsockname()) if tcp else None))
@@ -660,7 +654,9 @@ def main(listen=()):
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
     signal.signal(signal.SIGINT, lambda *_: stopping.set())
     where = ", ".join(
-        str(s.server_address) if s.tokens is None else "{}:{} (tokens)".format(*s.server_address)
+        str(s.server_address)
+        if s.tokens is None or s.front
+        else "{}:{} (tokens)".format(*s.server_address)
         for s in servers
     )
     log(f"[service] listening on {where} (models in {models})")

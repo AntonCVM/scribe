@@ -25,6 +25,8 @@ import re
 import time
 import urllib.request
 
+from scribe import render
+
 DEFAULT_LLM = "qwen3.8:27b-q6-mtp"
 
 # The model sometimes echoes the input prefix ("3. [speaker_1] …").
@@ -571,3 +573,44 @@ def write_summary(lines_by_file, model=None, glossary=(), lang="es", max_words=3
     """A prose summary per recording, written in `lang`: from the transcript itself if it
     fits in one fragment, otherwise from notes per fragment. Same shapes as `write_minutes`."""
     return _synthesise("summary", lines_by_file, model, glossary, lang, max_words, direct=True)
+
+
+def run(p):
+    """An `llm` job (`protocol.py`): shared glossary → correction → translation → minutes and
+    summary, with a single load of the LLM. The service runs it, or the client when the
+    service has no way to Ollama (`SCRIBE_NO_LLM`)."""
+    model, files, lang = p.get("model"), p["files"], p.get("prompt_lang") or "es"
+    target = p.get("translate")
+    res = {
+        "glossary": list(p.get("seed") or []),
+        "corrected": {},
+        "translated": {},
+        "minutes": {},
+        "summary": {},
+        # minutes and summary in the translation's language; otherwise in the prompts' one
+        "minutes_lang": target or lang,
+    }
+    try:
+        if p.get("correct"):
+            res["corrected"], res["glossary"] = correct(
+                {k: f["turns"] for k, f in files.items()},
+                model,
+                res["glossary"],
+                auto=bool(p.get("auto")),
+                lang=lang,
+            )
+        text = {k: res["corrected"].get(k) or f["turns"] for k, f in files.items()}
+        if target:
+            res["translated"] = translate(text, target, model, res["glossary"])
+            text = res["translated"]
+        lines = {
+            k: render.minutes_lines(text[k], f.get("names"), f.get("voices"))
+            for k, f in files.items()
+        }
+        if p.get("minutes"):
+            res["minutes"] = write_minutes(lines, model, res["glossary"], res["minutes_lang"])
+        if p.get("summary"):
+            res["summary"] = write_summary(lines, model, res["glossary"], res["minutes_lang"])
+    finally:
+        unload(model)
+    return res

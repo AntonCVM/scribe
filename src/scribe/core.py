@@ -80,6 +80,8 @@ DICOW = Path(
     os.environ.get("SCRIBE_DICOW_PROJECT") or Path(__file__).resolve().parents[2] / "dicow"
 )
 DICOW_ENV = os.environ.get("SCRIBE_DICOW_ENV")
+# Or its Python, with that environment already made (nothing is installed: no uv).
+DICOW_PYTHON = os.environ.get("SCRIBE_DICOW_PYTHON")
 
 # Progress. The service replaces this module-level `print` to forward it to clients.
 print = functools.partial(print, flush=True)
@@ -159,7 +161,7 @@ def check_gpu(minimum_gb=12):
     if free < minimum_gb:
         raise CoreError(
             f"Only {free:.1f} GB of VRAM free and ~{minimum_gb} are needed. "
-            "Free the GPU (e.g. `ollama-ctl pin off`) and run it again."
+            "Free the GPU (unload the models of other services) and run it again."
         )
 
 
@@ -487,9 +489,13 @@ def transcribe_dicow(wavs, diar, language, tmp):
     }
     if DICOW_ENV:
         env["UV_PROJECT_ENVIRONMENT"] = DICOW_ENV
+    python = (
+        [DICOW_PYTHON]
+        if DICOW_PYTHON
+        else ["uv", "run", "--frozen", "--project", str(DICOW), "python"]
+    )
     process = subprocess.Popen(
-        ["uv", "run", "--frozen", "--project", str(DICOW),
-         "python", str(DICOW / "dicow_batch.py"), str(manifest)],
+        [*python, str(DICOW / "dicow_batch.py"), str(manifest)],
         stdout=subprocess.PIPE,
         text=True,
         env=env,
