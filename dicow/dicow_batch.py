@@ -90,11 +90,16 @@ def load():
 
 
 def transcribe(model, fe, tok, wav, segments, language):
+    import numpy as np
     import soundfile as sf
     import torch
 
     speakers = sorted({s["speaker"] for s in segments})
     audio, _ = sf.read(wav, dtype="float32")
+    # Whisper takes no less than a 30 s window, and gives its segments only above one:
+    # silence up to 31 s.
+    if (short := 31 * 16000 - len(audio)) > 0:
+        audio = np.concatenate([audio, np.zeros(short, dtype="float32")])
     feats = fe(
         audio,
         sampling_rate=16000,
