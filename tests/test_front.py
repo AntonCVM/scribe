@@ -134,6 +134,9 @@ class Afresh(ServiceFixture):
         while ask("GET", "/v1/health")["gpu"]:  # never refused meanwhile
             self.assertLess(time.time(), limit)
         self.assertIsNone(p.poll())  # the same process, for whoever started it
+        for _ in range(200):  # asked to stop more than once at a time, it still stops
+            p.terminate()
+        self.assertEqual(p.wait(10), 0)
 
 
 class LlmInTheClient(ServiceFixture):

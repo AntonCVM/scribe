@@ -26,6 +26,7 @@ import hmac
 import http.server
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -703,13 +704,15 @@ def main(listen=()):
     models = core.configure_caches()
     clean_temporaries(path.parent)  # audio from a previous service that died halfway
     service = Service(path.parent)
-    stopping = threading.Event()
+    # Not an Event: its `set` hangs if a second signal lands inside the first one's, and the
+    # stop of a systemd unit sends two when a launcher passes its own on.
+    stopping = queue.SimpleQueue()
     for server in servers:
         server.service = service
         threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=service.worker, daemon=True).start()
-    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
-    signal.signal(signal.SIGINT, lambda *_: stopping.set())
+    signal.signal(signal.SIGTERM, lambda *_: stopping.put(None))
+    signal.signal(signal.SIGINT, lambda *_: stopping.put(None))
     where = ", ".join(
         str(s.server_address)
         if s.tokens is None or s.front
@@ -718,7 +721,10 @@ def main(listen=()):
     )
     log(f"[service] listening on {where} (models in {models})")
     try:
-        while not stopping.wait(1 if front else None):
+        while True:
+            with contextlib.suppress(queue.Empty):
+                stopping.get(timeout=1 if front else None)
+                break
             if service.spent():
                 start_afresh(servers[0], service)
     finally:
