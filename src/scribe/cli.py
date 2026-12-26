@@ -354,7 +354,10 @@ def llm_job(params):
     from scribe import correction
 
     # The LLM needs the whole VRAM; if the service is busy, both share it as they can.
-    call("POST", "/v1/unload", {})
+    if call("POST", "/v1/unload", {})[0] == 200:
+        limit = time.time() + 10
+        while protocol.call("GET", "/v1/health")[1].get("gpu") and time.time() < limit:
+            time.sleep(0.2)
     correction.print = note
     return correction.run(params)
 

@@ -183,6 +183,11 @@ def has_resident(key=None):
     return bool(_resident) if key is None else key in _resident
 
 
+def holds_gpu():
+    """This process has the GPU open: some of it is taken even with no model loaded."""
+    return "torch" in sys.modules and sys.modules["torch"].cuda.is_initialized()
+
+
 # The language identifier lives outside that slot: it is small (~30M parameters), and loading
 # it must not evict Canary between one note and the next. Released with everything else.
 _langid = {}

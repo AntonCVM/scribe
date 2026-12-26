@@ -52,6 +52,8 @@ LANGUAGE_CODE = re.compile(r"^[a-z]{2,3}(-[A-Za-z]{2,4})?$")
 # Without a way to Ollama (a sandbox with no network): `llm` jobs are refused, and
 # `/v1/health` says so, so that the client runs that stage itself.
 NO_LLM = bool(os.environ.get("SCRIBE_NO_LLM"))
+# Behind a front, how long after its last job a service with no model loaded starts afresh.
+AFRESH_S = 60
 JOB_URL = re.compile(r"^/v1/jobs/([0-9a-f]{8})(/events|/collect)?$")
 
 log = functools.partial(print, flush=True)
@@ -149,6 +151,7 @@ class Service:
         self.running = []
         self.abort = threading.Event()  # all of the running batch was cancelled
         self.last = time.time()
+        self.asked = False  # to let go of the GPU: whole, as soon as nobody waits for anything
         # Stage progress comes out of their modules' `print`: forward it to the clients. And
         # between steps they ask whether to go on.
         core.print = correction.print = self.report
@@ -401,8 +404,20 @@ class Service:
             if self.running or self.queue:
                 return False
             core.release_models()  # under the lock: the worker cannot start a job meanwhile
+            self.asked = True
         log("[gpu] models released on request")
         return True
+
+    def spent(self):
+        """Nothing here is of use to anyone, but the process still holds the GPU: PyTorch keeps
+        almost 1 GB of it for as long as it lives, enough for an LLM not to fit."""
+        with self.cond:
+            return (
+                core.holds_gpu()
+                and not core.has_resident()
+                and not (self.running or self.queue or self.jobs or self.uploads)
+                and (self.asked or time.time() - self.last > AFRESH_S)
+            )
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -486,7 +501,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise Refused(403, "requests from web pages are refused")
             if (method, url.path) == ("GET", "/v1/health"):
                 return self.reply(
-                    200, {"ok": True, "llm": not NO_LLM, "loaded": core.has_resident()}
+                    200,
+                    {
+                        "ok": True,
+                        "llm": not NO_LLM,
+                        "loaded": core.has_resident(),
+                        "gpu": core.holds_gpu(),
+                    },
                 )
             who = self.identity()
             if (method, url.path) == ("PUT", "/v1/uploads"):
@@ -549,6 +570,22 @@ class TCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     front = False
 
+    def __init__(self, *args, **kwargs):
+        self.answering, self.lock = 0, threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        with self.lock:
+            self.answering += 1
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self.lock:
+                self.answering -= 1
+
 
 class TCP6Server(TCPServer):
     address_family = socket.AF_INET6
@@ -596,6 +633,23 @@ def bind_tcp(address, tokens):
     return server
 
 
+def start_afresh(server, service):
+    """Become a new process, which holds none of the GPU, on the same listening socket: whoever
+    connects meanwhile waits in its queue. Returns only if someone came at the last moment."""
+    server.shutdown()  # no new connections; those being answered finish
+    limit = time.time() + 5
+    while server.answering and time.time() < limit:
+        time.sleep(0.01)
+    if server.answering or not service.spent():
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return
+    log("[gpu] starting afresh, to let go of all of it")
+    sys.stdout.flush()
+    os.set_inheritable(server.fileno(), True)
+    os.environ["SCRIBE_FRONT_FD"] = str(server.fileno())
+    os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+
+
 def clean_temporaries(folder):
     """Delete leftover job directories (uploads, intermediate WAVs) and return how many
     remain: no copies of audio may be left behind, not even if the service dies halfway."""
@@ -628,7 +682,10 @@ def main(listen=()):
         kind, where = protocol.parse_address(front)
         if kind != "tcp" or where[0] != "127.0.0.1":
             sys.exit(f"SCRIBE_FRONT takes 127.0.0.1:port: {front}")
-        servers.append(bind_tcp(where, None))
+        if fd := os.environ.pop("SCRIBE_FRONT_FD", None):  # from `start_afresh`
+            servers.append(adopt(socket.socket(fileno=int(fd)), None))
+        else:
+            servers.append(bind_tcp(where, None))
         servers[0].front = True
     elif activated := systemd_sockets():
         for s in activated:
@@ -661,7 +718,9 @@ def main(listen=()):
     )
     log(f"[service] listening on {where} (models in {models})")
     try:
-        stopping.wait()
+        while not stopping.wait(1 if front else None):
+            if service.spent():
+                start_afresh(servers[0], service)
     finally:
         for server in servers:
             server.shutdown()

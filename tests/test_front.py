@@ -3,12 +3,15 @@
 import http.client
 import json
 import os
+import socket
+import subprocess
 import sys
 import threading
+import time
 import unittest
 from unittest import mock
 
-from scribe import cli, correction, service
+from scribe import cli, core, correction, service
 from tests.test_service import ServiceFixture
 
 
@@ -59,6 +62,68 @@ class Unload(ServiceFixture):
             cli.job("transcribe", self.params(), wait=False)  # queued: no worker
             self.assertEqual(cli.call("POST", "/v1/unload", {})[0], 409)
             release.assert_called_once()
+
+
+class Afresh(ServiceFixture):
+    """The process holds part of the GPU for as long as it lives: it is replaced when idle."""
+
+    def test_only_when_nobody_waits_for_anything(self):
+        with (
+            mock.patch.object(core, "holds_gpu", lambda: True),
+            mock.patch.object(core, "has_resident", lambda: False),
+        ):
+            self.assertFalse(self.service.spent())  # its last job was just now
+            self.service.last -= service.AFRESH_S + 1
+            self.assertTrue(self.service.spent())
+            cli.job("transcribe", self.params(), wait=False)
+            self.assertFalse(self.service.spent())
+            self.service.jobs.clear(), self.service.queue.clear(), self.service.uploads.clear()
+            with mock.patch.object(core, "has_resident", lambda: True):
+                self.assertFalse(self.service.spent())  # a loaded model stays
+        self.assertFalse(self.service.spent())  # nothing of the GPU to give back
+
+    def test_the_new_process_keeps_the_socket(self):
+        code = (
+            "import sys, types; from scribe import core, service\n"
+            "import os; again = 'AGAIN' in os.environ; os.environ['AGAIN'] = '1'\n"
+            "core.holds_gpu = lambda: not again\n"
+            "service.main()\n"
+        )
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        env = os.environ | {
+            "SCRIBE_FRONT": f"127.0.0.1:{port}",
+            "SCRIBE_SOCKET": str(self.project / "other" / "s.sock"),
+            "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
+        }
+        p = subprocess.Popen(
+            [sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+
+        def ask(method, path):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                c.request(method, path, b"{}")
+                return json.loads(c.getresponse().read())
+            finally:
+                c.close()
+
+        limit = time.time() + 10
+        while True:
+            try:
+                self.assertTrue(ask("GET", "/v1/health")["gpu"])
+                break
+            except ConnectionRefusedError:
+                self.assertLess(time.time(), limit)
+                time.sleep(0.05)
+        self.assertTrue(ask("POST", "/v1/unload")["ok"])
+        while ask("GET", "/v1/health")["gpu"]:  # never refused meanwhile
+            self.assertLess(time.time(), limit)
+        self.assertIsNone(p.poll())  # the same process, for whoever started it
 
 
 class LlmInTheClient(ServiceFixture):

@@ -19,9 +19,10 @@ service through a browser (the DNS-rebinding class of bugs Ollama had, CVE-2024-
 The audio travels in the request, never as a path: the service reads nothing of the
 client's disk, so it can live on another machine.
 
-    GET    /v1/health                → {"ok": true, "llm": bool, "loaded": bool}  (no token
+    GET    /v1/health                → {"ok": true, "llm": bool, "loaded": bool, "gpu": bool}  (no token
                                      needed); llm: it takes `llm` jobs, else the client runs
-                                     that stage; loaded: it keeps a model in the GPU
+                                     that stage; loaded: it keeps a model in the GPU; gpu: it holds
+                                     some of it, model or not
     PUT    /v1/uploads?name=a.m4a    body: the audio → {"upload": id}
     POST   /v1/jobs[?follow=1]       {type, params} → {"id"}; with follow, a stream of JSON
                                      lines: {"id"}, {"progress": line}…, and the final state
