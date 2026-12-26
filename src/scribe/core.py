@@ -185,7 +185,10 @@ def has_resident(key=None):
 
 def holds_gpu():
     """This process has the GPU open: some of it is taken even with no model loaded."""
-    return "torch" in sys.modules and sys.modules["torch"].cuda.is_initialized()
+    # The worker may be halfway through importing torch: a module without its `cuda` yet.
+    cuda = getattr(sys.modules.get("torch"), "cuda", None)
+    initialized = getattr(cuda, "is_initialized", None)
+    return initialized is not None and initialized()
 
 
 # The language identifier lives outside that slot: it is small (~30M parameters), and loading

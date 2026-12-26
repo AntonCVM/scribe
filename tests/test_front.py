@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -81,6 +82,15 @@ class Afresh(ServiceFixture):
             with mock.patch.object(core, "has_resident", lambda: True):
                 self.assertFalse(self.service.spent())  # a loaded model stays
         self.assertFalse(self.service.spent())  # nothing of the GPU to give back
+
+    def test_a_half_imported_torch_holds_nothing(self):
+        torch = types.ModuleType("torch")
+        with mock.patch.dict(sys.modules, torch=torch):
+            self.assertFalse(core.holds_gpu())
+            torch.cuda = types.ModuleType("torch.cuda")
+            self.assertFalse(core.holds_gpu())
+            torch.cuda.is_initialized = lambda: True
+            self.assertTrue(core.holds_gpu())
 
     def test_the_new_process_keeps_the_socket(self):
         code = (
