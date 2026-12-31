@@ -109,6 +109,14 @@ class ServiceFixture(unittest.TestCase):
             time.sleep(0.01)
         self.fail(f"{id_} never got to {state}")
 
+    def wait_no_jobs(self):
+        """The service deletes a job just after sending its result: the client can get here first."""
+        for _ in range(500):
+            if not self.service.jobs:
+                return
+            time.sleep(0.01)
+        self.fail(f"jobs left in the service: {list(self.service.jobs)}")
+
     def blocking_batch(self, go):
         """A batch that keeps asking whether to go on until `go` is set (or 5 s)."""
 
@@ -137,7 +145,7 @@ class WithService(ServiceFixture):
         self.assertEqual(d["language"], "es")
         self.assertIn("**Speaker 1**", (self.project / "output" / "meeting.md").read_text())
         self.assertFalse((self.project / "voices").exists())  # without auto no voice is saved
-        self.assertEqual(self.service.jobs, {})  # delivered and deleted from the service
+        self.wait_no_jobs()  # delivered and deleted from the service
 
     def test_note_goes_to_stdout_and_leaves_no_files(self):
         self.start_worker()

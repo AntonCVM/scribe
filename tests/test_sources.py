@@ -163,7 +163,7 @@ class Links(ServiceFixture):
         out, err = self.run_cli("note", "https://example.com/v", "--captions")
         self.assertEqual(out.strip(), "hola qué tal muy bien\ny & después")
         self.assertEqual(self.uploads, [])  # nothing went to the GPU
-        self.assertEqual(self.service.jobs, {})
+        self.wait_no_jobs()
         self.assertIn("[captions] Una charla_ prueba: automatic, es", err)
         dl = self.calls("yt-dlp")
         self.assertEqual(dl[0][-1], "https://example.com/v")
