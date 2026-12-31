@@ -266,8 +266,8 @@ stateless service, voices scoped per project — but each piece exists elsewhere
 - `scripts/service.sh` starts the daemon with the full environment: it loads `.env.local`
   and enters the devShell with `nix develop` if needed. Without Nix, it uses the toolchain
   on the PATH.
-- NeMo pinned to a GitHub commit (`NVIDIA-NeMo/Speech`): 3.0.0 on PyPI cannot load
-  Nemotron-3-Diarization. PyTorch 2.12 cu132 in both environments (shared via the uv cache).
+- NeMo from PyPI, 3.1.0 or later (the first there that loads Nemotron-3-Diarization), never
+  built here (`no-build-package`). PyTorch 2.12 cu132 in both environments (shared via the uv cache).
 - DiCoW's remote code (`trust_remote_code`) has been reviewed (no network, system or file
   access) and is pinned to commit `99c64e8`; if the revision changes, review it again.
 - On NixOS the devShell sets `LD_LIBRARY_PATH` (libstdc++, zlib, `/run/opengl-driver/lib`)
